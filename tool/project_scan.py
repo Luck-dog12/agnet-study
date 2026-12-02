@@ -12,6 +12,7 @@ import unicodedata
 from tool import file_access
 from app.security_domain import path_is_sealed_secret
 from tool.file_access import ToolAccessDenied, ToolExecutionError
+from tool.path_glob import full_match
 from tool.policy import PolicyLoadError, load_tool_policy, path_is_allowed
 
 
@@ -42,7 +43,7 @@ class ScanResult:
 
 def matches_glob(path: str, pattern: str) -> bool:
     """使用完整 POSIX 路径匹配；``**`` 可跨越任意数量的目录。"""
-    return PurePosixPath(path).full_match(pattern, case_sensitive=True)
+    return full_match(path, pattern, case_sensitive=True)
 
 
 def _is_reparse_point(info: os.stat_result) -> bool:

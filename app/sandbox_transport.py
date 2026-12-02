@@ -22,6 +22,7 @@ from typing import Any, Protocol
 
 from tool.editor_file import _apply_edit
 from tool.grep import MAX_EXCERPT_CHARACTERS, MAX_SEARCHABLE_FILE_BYTES, _excerpt, _positions
+from tool.path_glob import full_match
 
 
 SandboxPathPredicate = Callable[[str, bool], bool]
@@ -2066,7 +2067,7 @@ class E2BSandboxTransport:
                 continue
             if path_predicate(relative, False) is not True:
                 raise ValueError("远端列举返回了策略禁止的路径。")
-            if PurePosixPath(relative).full_match(pattern):
+            if full_match(relative, pattern):
                 output.append(SandboxFileEntry(path, size))
         output.sort(key=lambda item: item.path)
         truncated = truncated or len(output) > max_results

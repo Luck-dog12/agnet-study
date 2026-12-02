@@ -43,7 +43,7 @@ class ObservabilityTests(unittest.TestCase):
         registry_module = importlib.import_module("tool.registry")
         self.assertEqual(observability_module._REGISTERED_TOOL_NAMES, frozenset(registry_module._REGISTRY))
         with TemporaryDirectory() as directory:
-            project = Path(directory)
+            project = Path(directory).resolve()
             observer = self.observer(project)
             first = observer.start_tool("read_file", {"path": "secret-marker.txt"})
             second = observer.start_tool("read_file", {"path": "other.txt"})
@@ -57,7 +57,7 @@ class ObservabilityTests(unittest.TestCase):
 
     def test_all_events_write_one_daily_json_array_without_terminal_output(self):
         with TemporaryDirectory() as directory:
-            project = Path(directory)
+            project = Path(directory).resolve()
             terminal = io.StringIO()
             observer = self.observer(project)
             with patch("sys.stderr", terminal):
@@ -81,7 +81,7 @@ class ObservabilityTests(unittest.TestCase):
 
     def test_record_limit_rotates_to_numbered_daily_shard_before_overflow(self):
         with TemporaryDirectory() as directory:
-            project = Path(directory)
+            project = Path(directory).resolve()
             observer = self.observer(project)
             with patch("app.observability._MAX_LOG_RECORDS", 2):
                 first = observer.start_tool("read_file", {"path": "hidden"})
@@ -101,7 +101,7 @@ class ObservabilityTests(unittest.TestCase):
 
     def test_byte_limit_rotates_and_every_shard_stays_within_limit(self):
         with TemporaryDirectory() as directory:
-            project = Path(directory)
+            project = Path(directory).resolve()
             observer = self.observer(project)
             byte_limit = 700
             with patch("app.observability._MAX_LOG_FILE_BYTES", byte_limit):
@@ -115,7 +115,7 @@ class ObservabilityTests(unittest.TestCase):
 
     def test_next_day_starts_again_from_unnumbered_file(self):
         with TemporaryDirectory() as directory:
-            project = Path(directory)
+            project = Path(directory).resolve()
             current = [self.fixed_now]
             log_dir = project / "data/log"
             self.project_patch = patch("app.observability._PROJECT_ROOT", project)
@@ -136,7 +136,7 @@ class ObservabilityTests(unittest.TestCase):
 
     def test_registry_records_unregistered_call_and_result_safely(self):
         with TemporaryDirectory() as directory:
-            project = Path(directory)
+            project = Path(directory).resolve()
             observer = self.observer(project)
             raw = call_tool(
                 ToolCall(id="call-1", name="SENSITIVE_FAKE_TOOL", arguments={"token": "SENSITIVE_TOKEN"}),
@@ -153,7 +153,7 @@ class ObservabilityTests(unittest.TestCase):
 
     def test_diff_and_pending_candidate_never_enter_observability_log(self):
         with TemporaryDirectory() as directory:
-            project = Path(directory)
+            project = Path(directory).resolve()
             target = project / "source.txt"
             target.write_text("SENSITIVE_BEFORE", encoding="utf-8")
             observer = self.observer(project)
@@ -177,6 +177,7 @@ class ObservabilityTests(unittest.TestCase):
                 )
             self.assertEqual(ToolMessage.model_validate_json(raw).result.status, "denied")
             self.assertEqual(target.read_text(encoding="utf-8"), "SENSITIVE_BEFORE")
+            self.assertEqual([request.phase for request in requests], ["operation", "diff"])
             log_file, _ = self.records(project)
             rendered = log_file.read_text(encoding="utf-8")
             for secret in (
@@ -189,7 +190,7 @@ class ObservabilityTests(unittest.TestCase):
 
     def test_unvalidated_enumerations_and_scalars_are_never_echoed(self):
         with TemporaryDirectory() as directory:
-            project = Path(directory)
+            project = Path(directory).resolve()
             observer = self.observer(project)
             observer.start_tool("bash_shell", {
                 "command": "SENSITIVE_COMMAND", "paths": ["SENSITIVE_PATH"],
@@ -214,7 +215,7 @@ class ObservabilityTests(unittest.TestCase):
 
     def test_retention_keeps_today_and_previous_six_days_only(self):
         with TemporaryDirectory() as directory:
-            project = Path(directory)
+            project = Path(directory).resolve()
             log_dir = project / "data" / "log"
             log_dir.mkdir(parents=True)
             for day in range(1, 10):
@@ -243,10 +244,10 @@ class ObservabilityTests(unittest.TestCase):
 
     def test_retention_does_not_delete_old_hardlink_or_symlink(self):
         with TemporaryDirectory() as directory:
-            project = Path(directory) / "project"
+            project = Path(directory).resolve() / "project"
             log_dir = project / "data" / "log"
             log_dir.mkdir(parents=True)
-            outside = Path(directory) / "outside.json"
+            outside = Path(directory).resolve() / "outside.json"
             outside.write_text("KEEP", encoding="utf-8")
             hardlink = log_dir / "tool-calls-2026-01-01.json"
             try:
@@ -269,8 +270,8 @@ class ObservabilityTests(unittest.TestCase):
 
     def test_hard_link_log_is_rejected_without_modifying_target(self):
         with TemporaryDirectory() as directory:
-            project = Path(directory) / "project"
-            outside = Path(directory) / "outside.txt"
+            project = Path(directory).resolve() / "project"
+            outside = Path(directory).resolve() / "outside.txt"
             log_dir = project / "data" / "log"
             log_dir.mkdir(parents=True)
             outside.write_text("KEEP", encoding="utf-8")
@@ -289,7 +290,7 @@ class ObservabilityTests(unittest.TestCase):
 
     def test_corrupt_first_shard_is_preserved_and_current_event_stops(self):
         with TemporaryDirectory() as directory:
-            project = Path(directory)
+            project = Path(directory).resolve()
             log_dir = project / "data" / "log"
             log_dir.mkdir(parents=True)
             first_shard = log_dir / f"tool-calls-{self.fixed_now.date().isoformat()}.json"

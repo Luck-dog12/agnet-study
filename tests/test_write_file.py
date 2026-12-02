@@ -421,7 +421,8 @@ class WriteFileTests(unittest.TestCase):
         }), "denied")
         self.assertEqual(secret.read_bytes(), b"OUTSIDE_SECRET")
 
-    def test_actual_outside_handle_is_denied_before_any_content_operation(self):
+    @unittest.skipUnless(os.name == "nt", "Windows handle-path verification test")
+    def test_windows_outside_handle_is_denied_before_any_content_operation(self):
         secret = self.outside / "secret.txt"
         secret.write_bytes(b"OUTSIDE_SECRET")
         (self.root / "inside.txt").write_bytes(b"inside")

@@ -1,5 +1,9 @@
 # Coding Agent 构建状态与新会话交接
 
+2026-12-03 CI 跨平台修复：首次真实 GitHub Actions 暴露 Python 3.11 不支持 `PurePosixPath.full_match`，现将文件白名单、本机搜索和远端列举统一到按路径段匹配的兼容实现，保留完整路径、递归 `**` 和各调用点的大小写规则；字符类不能跨目录。补齐旧 Python 的 Windows 保留设备名判断。新增 6 项回归，其中支持原生 API 的 Python 版本还执行 2,376 组 glob 差分子用例。修复离线 RAM 策略测试对私有 `.env` 的依赖、Windows 临时根路径未规范化，以及 Linux 符号链接清理；Windows 句柄模拟测试仅在 Windows 执行，两平台共有的链接越界测试保持执行。
+
+本地项目 `.venv` 验证：完整离线 **964 项：939 通过、25 跳过，耗时 33.813 秒**；编译检查、`pip check` 和 `git diff --check` 通过。修复后重新执行固定生产 Canary，三道真实云门禁全部通过；跨沙箱恢复和运行中取消两项真实云状态测试也通过，耗时 **110.088 秒**，保留精确清理及 provider `active=0` 验收。待提交文件未发现当前配置的真实密钥。修复提交的 Actions 结果以仓库运行记录为准；此前首次 CI 失败不能视为已通过。
+
 2026-11-27 沙箱状态接口验收与 CI/CD：固定生产 Canary 的三道真实云门禁全部通过，安全摘要为 `status=success`、`exit_code=0`、`completed_gates=3`，其中 OSS RAM prefix 最小权限、双 Sandbox 安全边界、默认 remote 新会话与显式 local 回滚均为 `passed`。随后在既有真实云 CodingAgent A→B 恢复及运行中取消用例中补充 `get_status()` 断言，两项均通过，耗时 **104.470 秒**：初始空闲、审批等待、远端 handle 绑定时运行中、完成轮与后台任务统计、跨实例恢复后的最近轮次、取消后的迟到结果仍保持 cancelled，以及关闭后 stopped 均一致。用例使用受控模型脚本和真实云 SDK/执行/OSS，保留宿主未被修改、精确清理和 provider `active=0` 的原验收条件；不能把这些结果描述为真实模型自主规划云任务，也未重新验证空闲回收和续期的所有真实时序。
 
 新增 GitHub Actions 配置：CI 在 main、codex 分支、PR 或手动入口运行 Windows/Ubuntu × Python 3.11/3.13 四组合，均创建并使用项目 `.venv`，执行离线 unittest、编译和依赖检查；通过后提供同一提交的源码 ZIP 与 SHA-256 校验文件。真实模型和云门禁保持关闭，不读取云 Secrets。CD 在 `v*` 标签触发，复用同标签提交的完整 CI，校验标签与项目版本后发布 GitHub Releases 源码包；保留运行所需的 code.md、工具策略和 Skills，不冒充可独立运行的 wheel，也不配置未知服务器部署。Action 固定完整提交 SHA，发布写权限仅限发布任务，不覆盖已有 Release。操作说明见 `docs/CI_CD.md`。

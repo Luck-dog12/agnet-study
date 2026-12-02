@@ -27,7 +27,7 @@ def event(call: ToolCall) -> ToolCallEventData:
 class RecoveryInspectionTests(unittest.TestCase):
     def test_write_postcondition_is_read_only_and_never_auto_resolves(self):
         with tempfile.TemporaryDirectory() as root:
-            project = Path(root)
+            project = Path(root).resolve()
             target = project / "answer.txt"
             target.write_text("完成", encoding="utf-8")
             before = (target.read_bytes(), target.stat().st_mtime_ns)
@@ -47,14 +47,14 @@ class RecoveryInspectionTests(unittest.TestCase):
                 id="remove", name="bash_shell",
                 arguments={"command": "remove_file", "paths": ["gone.txt"]},
             ))
-            with patch("tool.file_access._PROJECT_ROOT", Path(root)):
+            with patch("tool.file_access._PROJECT_ROOT", Path(root).resolve()):
                 result = inspect_external_state(call)
             self.assertEqual(result.state, "matches_requested")
             self.assertIn("不能证明", result.evidence)
 
     def test_editor_and_unittest_remain_unknown(self):
         with tempfile.TemporaryDirectory() as root:
-            project = Path(root)
+            project = Path(root).resolve()
             (project / "a.py").write_text("old\n", encoding="utf-8")
             calls = (
                 ToolCall(id="edit", name="editor_file", arguments={
@@ -135,7 +135,7 @@ class RecoveryToolRuntimeTests(unittest.TestCase):
 
     def test_inspect_then_resolve_uses_exact_target_and_single_use_token(self):
         with tempfile.TemporaryDirectory() as root, patch(
-            "tool.file_access._PROJECT_ROOT", Path(root)
+            "tool.file_access._PROJECT_ROOT", Path(root).resolve()
         ):
             runtime = self.runtime()
             inspected = runtime.inspect(self.inspect_arguments())
@@ -158,7 +158,7 @@ class RecoveryToolRuntimeTests(unittest.TestCase):
 
     def test_target_mismatch_consumes_token_and_never_resolves(self):
         with tempfile.TemporaryDirectory() as root, patch(
-            "tool.file_access._PROJECT_ROOT", Path(root)
+            "tool.file_access._PROJECT_ROOT", Path(root).resolve()
         ):
             runtime = self.runtime()
             inspected = runtime.inspect(self.inspect_arguments())
@@ -176,9 +176,9 @@ class RecoveryToolRuntimeTests(unittest.TestCase):
 
     def test_resolve_rechecks_and_rejects_changed_external_state(self):
         with tempfile.TemporaryDirectory() as root, patch(
-            "tool.file_access._PROJECT_ROOT", Path(root)
+            "tool.file_access._PROJECT_ROOT", Path(root).resolve()
         ):
-            project = Path(root)
+            project = Path(root).resolve()
             runtime = self.runtime()
             inspected = runtime.inspect(self.inspect_arguments())
             (project / "answer.txt").write_text("x", encoding="utf-8")
@@ -202,7 +202,7 @@ class RecoveryToolRuntimeTests(unittest.TestCase):
         )
         for expected_state, resolution, content in cases:
             with self.subTest(state=expected_state, resolution=resolution), tempfile.TemporaryDirectory() as root:
-                project = Path(root)
+                project = Path(root).resolve()
                 if content is not None:
                     (project / "answer.txt").write_text(content, encoding="utf-8")
                 self.resolutions.clear()
@@ -268,7 +268,7 @@ class RecoveryToolRuntimeTests(unittest.TestCase):
                     step=unknown_call.step,
                     call_id=unknown_call.call.id,
                 )
-                with patch("tool.file_access._PROJECT_ROOT", Path(root)):
+                with patch("tool.file_access._PROJECT_ROOT", Path(root).resolve()):
                     inspected = runtime.inspect(inspect_arguments)
                     self.assertEqual(inspected.state, "unknown")
                     output = runtime.resolve(ResolveRecoveryArguments(
@@ -293,7 +293,7 @@ class RecoveryToolRuntimeTests(unittest.TestCase):
         unbound = ToolMessage.model_validate_json(call_tool(inspect_call))
         self.assertEqual(unbound.result.status, "denied")
         with tempfile.TemporaryDirectory() as root, patch(
-            "tool.file_access._PROJECT_ROOT", Path(root)
+            "tool.file_access._PROJECT_ROOT", Path(root).resolve()
         ):
             runtime = self.runtime()
             inspected_message = ToolMessage.model_validate_json(call_tool(

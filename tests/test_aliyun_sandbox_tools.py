@@ -15,7 +15,6 @@ import unittest
 from unittest import mock
 import sys
 import time
-from pathlib import PurePosixPath
 from types import SimpleNamespace
 from typing import Sequence
 
@@ -35,6 +34,7 @@ from app.execution_backend import (
     WorkspaceDescription,
 )
 from tests.sandbox_cleanup_fakes import empty_recovery_provider
+from tool.path_glob import full_match
 
 
 def AliyunSandboxExecutionBackend(*args, **kwargs):
@@ -276,7 +276,7 @@ class FakeTransport:
             relative = path[len(self.workspace_root) + 1 :]
             if (
                 not path_predicate(relative, False)
-                or not PurePosixPath(relative).full_match(file_pattern)
+                or not full_match(relative, file_pattern)
             ):
                 continue
             text = data.decode("utf-8")

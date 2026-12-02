@@ -15,6 +15,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from app.security_domain import path_is_sealed_secret
+from tool.path_glob import full_match
 from tool.path_safety import is_windows_reserved
 
 
@@ -223,9 +224,8 @@ def path_is_protected(relative_path: str, policy: ToolPolicy) -> bool:
 
 def path_matches_allowed_pattern(relative_path: str, policy: ToolPolicy) -> bool:
     """判断规范 POSIX 相对路径是否位于配置的项目白名单。"""
-    path = PurePosixPath(relative_path)
     return any(
-        path.full_match(pattern, case_sensitive=False)
+        full_match(relative_path, pattern, case_sensitive=False)
         for pattern in policy.file_access.allowed_path_patterns
     )
 

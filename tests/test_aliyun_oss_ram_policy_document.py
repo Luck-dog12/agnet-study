@@ -8,8 +8,6 @@ import posixpath
 from pathlib import Path
 import unittest
 
-from dotenv import dotenv_values
-
 from app.sandbox_config import SandboxSettings
 
 
@@ -27,26 +25,21 @@ _OBJECT_ACTIONS = {
 }
 
 
-def _configured_bucket_and_prefix() -> tuple[str, str]:
-    values = dotenv_values(
-        _PROJECT_ROOT / ".env",
-        encoding="utf-8-sig",
-        interpolate=False,
-    )
-    bucket = values.get("ALIYUN_OSS_BUCKET")
-    bucket_path = values.get("ALIYUN_OSS_BUCKET_PATH")
+def _template_bucket_and_prefix() -> tuple[str, str]:
+    # The tracked policy is a concrete, non-secret example. Its static contract
+    # must not depend on a developer's untracked .env or cloud credentials.
+    # Deployed account/prefix isolation is verified by the separate live gate.
     settings = SandboxSettings(
-        oss_bucket=bucket,
-        oss_bucket_path=bucket_path,
+        oss_bucket="coding-agent",
+        oss_bucket_path="/projects/coding-agent/runs/connectivity-probe",
     )
-    if settings.oss_bucket is None or settings.oss_bucket_path is None:
-        raise AssertionError("OSS Bucket 与 bucketPath 必须在项目 .env 中配置。")
+    assert settings.oss_bucket is not None and settings.oss_bucket_path is not None
     return settings.oss_bucket, settings.oss_bucket_path.removeprefix("/")
 
 
 class AliyunOssRamPolicyDocumentTests(unittest.TestCase):
-    def test_policy_is_exactly_scoped_to_configured_bucket_and_prefix(self) -> None:
-        bucket, prefix = _configured_bucket_and_prefix()
+    def test_policy_is_exactly_scoped_to_template_bucket_and_prefix(self) -> None:
+        bucket, prefix = _template_bucket_and_prefix()
         policy = json.loads(_POLICY_PATH.read_text(encoding="utf-8"))
 
         self.assertEqual(set(policy), {"Version", "Statement"})

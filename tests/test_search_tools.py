@@ -47,7 +47,12 @@ class SearchToolTests(unittest.TestCase):
         self.root_patch.stop()
         for link in self.links:
             if os.path.lexists(link):
-                os.rmdir(link) if link.is_dir() else link.unlink()
+                if link.is_symlink():
+                    link.unlink()
+                elif link.is_dir():
+                    os.rmdir(link)  # Windows directory junction.
+                else:
+                    link.unlink()
         self.temporary.cleanup()
 
     def write(self, path: str, content: str | bytes) -> Path:

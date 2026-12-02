@@ -79,7 +79,12 @@ class EditorFileTests(unittest.TestCase):
         for link in self.links:
             self.assertEqual(link.parent, self.root)
             if os.path.lexists(link):
-                os.rmdir(link) if link.is_dir() else link.unlink()
+                if link.is_symlink():
+                    link.unlink()
+                elif link.is_dir():
+                    os.rmdir(link)  # Windows directory junction.
+                else:
+                    link.unlink()
         self.temporary.cleanup()
 
     def write(self, path: str, raw: bytes) -> Path:
