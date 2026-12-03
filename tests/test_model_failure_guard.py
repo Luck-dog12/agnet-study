@@ -234,6 +234,17 @@ class AvailabilityCliTests(unittest.TestCase):
         return events, stdout.getvalue(), stderr.getvalue()
 
     def test_startup_failure_discards_input_and_recovery_accepts_first_new_line(self):
+        from app import main as main_module
+
+        recovered_request_finished = Event()
+        original_submit = main_module.DaemonExecutor.submit
+
+        def submit(executor, runner, prompt, **kwargs):
+            future = original_submit(executor, runner, prompt, **kwargs)
+            if prompt == "FIRST_NEW_REQUEST_AFTER_RECOVERY":
+                future.add_done_callback(lambda _future: recovered_request_finished.set())
+            return future
+
         client = FakeClient([reply(content="fresh result")])
 
         def produce(send, reads, incoming, service, _unavailable):
@@ -247,9 +258,13 @@ class AvailabilityCliTests(unittest.TestCase):
             reads.get(timeout=5)
             service.set_state("ready")
             incoming.put("FIRST_NEW_REQUEST_AFTER_RECOVERY")
+            # Exit cancels active work. Observe recovery through completion of
+            # the real request Future before ending this recovery scenario.
+            self.assertTrue(recovered_request_finished.wait(5))
             send("exit")
 
-        events, stdout, stderr = self.run_script(client, produce, initial_state="checking")
+        with patch.object(main_module.DaemonExecutor, "submit", new=submit):
+            events, stdout, stderr = self.run_script(client, produce, initial_state="checking")
         prompts = [event.data.message.content for event in events if event.type == "user/message"]
         self.assertEqual(prompts, ["FIRST_NEW_REQUEST_AFTER_RECOVERY"])
         self.assertEqual(len(client.completions.requests), 1)
@@ -258,6 +273,17 @@ class AvailabilityCliTests(unittest.TestCase):
         self.assertNotIn("/model reset", stderr + stdout)
 
     def test_runtime_outage_discards_deferred_input_and_recovers_without_reset(self):
+        from app import main as main_module
+
+        recovered_request_finished = Event()
+        original_submit = main_module.DaemonExecutor.submit
+
+        def submit(executor, runner, prompt, **kwargs):
+            future = original_submit(executor, runner, prompt, **kwargs)
+            if prompt == "NEW_COMPLETE_REQUEST":
+                future.add_done_callback(lambda _future: recovered_request_finished.set())
+            return future
+
         started, fail = Event(), Event()
 
         def failing_stream():
@@ -285,10 +311,12 @@ class AvailabilityCliTests(unittest.TestCase):
             reads.get(timeout=5)
             service.set_state("ready")
             incoming.put("NEW_COMPLETE_REQUEST")
+            self.assertTrue(recovered_request_finished.wait(5))
             send("exit")
 
         try:
-            events, stdout, stderr = self.run_script(client, produce)
+            with patch.object(main_module.DaemonExecutor, "submit", new=submit):
+                events, stdout, stderr = self.run_script(client, produce)
         finally:
             fail.set()
         prompts = [event.data.message.content for event in events if event.type == "user/message"]

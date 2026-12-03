@@ -30,7 +30,9 @@ class PermissionModeTests(unittest.TestCase):
 
         self.enterContext(ready_model_service_patch())
         self.temporary = tempfile.TemporaryDirectory(prefix="permission-tests-", dir="tests")
-        base = Path(self.temporary.name)
+        # Python 3.11 can return a relative name when dir is relative; the
+        # product root and full-access host paths must always be absolute.
+        base = Path(self.temporary.name).resolve()
         self.root = base / "项目"
         self.outside = base / "宿主目录"
         self.root.mkdir()
