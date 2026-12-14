@@ -1,0 +1,234 @@
+"""会话工具的离线请求、分组、稳定翻页与历史兼容性。"""
+
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from app.agent import CodingAgent
+from app.config import Settings
+from app.observability import Observability
+from app.schemas import (
+    AsyncTaskCompletedEventData, AsyncTaskStartedEventData, NormalHostEventData,
+    ToolCall, ToolCallEventData, ToolMessage, ToolResult, TurnStartEventData,
+)
+from app.workflow import (
+    SessionEventError, SessionEventWorkflow, tool_call_snapshot, tool_result_snapshot,
+    tool_retry_safety,
+)
+from tests.test_agent import FakeClient, reply
+from tests.test_async_workflow import TASK, append_until_accepted
+from tests.test_session_hardening import begin, completed
+from tool.registry import TOOLSCHEMAS, call_tool, tool_schemas_for_session
+
+
+def description(tools):
+    return next(
+        tool["function"]["description"] for tool in tools
+        if tool["function"]["name"] == "list_session_events"
+    )
+
+
+class SessionCatalogTests(unittest.TestCase):
+    def setUp(self):
+        self.workflow = SessionEventWorkflow.in_memory()
+        self.addCleanup(self.workflow.close)
+
+    def query(self, **arguments):
+        before = self.workflow.events
+        raw = call_tool(
+            ToolCall(id="query", name="list_session_events", arguments=arguments),
+            session_id=self.workflow.session_id, session_events=before,
+        )
+        self.assertEqual(self.workflow.events, before)
+        return ToolMessage.model_validate_json(raw).result
+
+    def test_sdk_bound_snapshot_excludes_own_call_and_keeps_message_order(self):
+        static_description = description(TOOLSCHEMAS)
+        client = FakeClient([
+            reply(content="SECRET_ANSWER", reasoning="SECRET_REASONING"),
+            reply(calls=[("SECRET_ID", "list_session_events", "{}")]),
+            reply(calls=[("second", "list_session_events", '{"turn":2}')]),
+            reply(content="完成"),
+        ])
+        with patch("app.agent.build_skill_catalog_message", return_value=None):
+            agent = CodingAgent(
+                client, Settings(api_key="offline"), session_workflow=self.workflow,
+                system_prompt="系统", observability=Mock(spec=Observability),
+            )
+        self.addCleanup(agent.close)
+        agent.run("SECRET_USER")
+        agent.run("列举以上事件")
+        requests = client.completions.requests
+        self.assertIn("through_seq=3", description(requests[0]["tools"]))
+        directory = description(requests[1]["tools"])
+        self.assertIn("第1轮[1-6", directory)
+        self.assertIn("第2轮[7-9", directory)
+        self.assertIn("4=assistant/message", directory)
+        self.assertNotIn("SECRET", directory)
+        self.assertEqual(description(TOOLSCHEMAS), static_description)
+        messages = requests[2]["messages"]
+        self.assertEqual(
+            [item["role"] for item in messages],
+            ["system", "user", "assistant", "tool"],
+        )
+        first = ToolResult.model_validate_json(messages[-1]["content"]).output
+        self.assertEqual((first.through_seq, first.turn_count), (9, 2))
+        self.assertEqual([node.status for node in first.groups], ["completed", "open"])
+        self.assertEqual(
+            [block.seq for node in first.groups for block in node.events], list(range(1, 10))
+        )
+        second = ToolResult.model_validate_json(requests[3]["messages"][-1]["content"]).output
+        self.assertNotIn("SECRET", first.model_dump_json() + second.model_dump_json())
+        self.assertNotIn("through_seq", str(second.groups))
+        blocks = {block.seq: block for block in second.groups[0].events}
+        self.assertEqual(blocks[11].details["tool_name"], "list_session_events")
+        self.assertEqual(blocks[12].details["call_seq"], 11)
+        self.assertEqual(blocks[14].details["step"], 1)
+        finished = self.query(turn=2).output.groups[0]
+        self.assertEqual((finished.status, finished.tool_call_count), ("completed", 2))
+        agent.compact_history(summary="已完成", replace_start_seq=1, replace_end_seq=6)
+        self.assertNotIn("SECRET_USER", str(agent.to_sdk_messages()))
+        self.assertNotIn("SECRET_ANSWER", str(agent.to_sdk_messages()))
+
+    def test_append_after_projection_does_not_advance_only_the_directory(self):
+        client = FakeClient([
+            reply(calls=[("first", "list_session_events", "{}")]),
+            reply(content="完成"),
+        ])
+        agent = CodingAgent(
+            client, Settings(api_key="offline"), session_workflow=self.workflow,
+            system_prompt="系统", observability=Mock(spec=Observability),
+        )
+        self.addCleanup(agent.close)
+        refresh = agent._refresh_messages
+
+        def append_after_first_step_projection():
+            refresh()
+            if len(self.workflow.events) == 3:
+                self.workflow.append(
+                    "host/normal", NormalHostEventData(source="cli", message="LATE_NOTICE")
+                )
+
+        with patch.object(agent, "_refresh_messages", append_after_first_step_projection):
+            agent.run("列目录")
+        first, second = client.completions.requests
+        self.assertIn("through_seq=3", description(first["tools"]))
+        self.assertNotIn("LATE_NOTICE", str(first["messages"]))
+        self.assertIn("4=host/normal", description(second["tools"]))
+        self.assertIn("LATE_NOTICE", str(second["messages"]))
+        result = ToolResult.model_validate_json(second["messages"][-1]["content"])
+        self.assertEqual(result.output.through_seq, 3)
+
+    def test_long_session_pages_fold_turns_and_keep_stable_prefix(self):
+        for _ in range(30):
+            completed(self.workflow)
+        summary = self.workflow.append_compaction_summary(
+            summary="SECRET_SUMMARY", replace_start_seq=1, replace_end_seq=6,
+        )
+        first = self.query().output
+        self.assertEqual(len(first.groups), 24)
+        self.assertEqual(first.next_start_seq, 145)
+        self.assertTrue(all(group.collapsed and not group.events for group in first.groups))
+        self.assertEqual(first.groups[0].count, 6)
+        completed(self.workflow)
+        second = self.query(start_seq=first.next_start_seq, through_seq=first.through_seq).output
+        self.assertEqual(second.turn_count, 30)
+        self.assertEqual([group.turn for group in second.groups], [25, 26, 27, 28, 29, 30, None])
+        self.assertIsNone(second.next_start_seq)
+        last = second.groups[-1]
+        self.assertEqual(last.status, "outside_turn")
+        self.assertEqual(last.events[0].seq, summary.seq)
+        self.assertEqual(last.events[0].details, {"replace_start_seq": 1, "replace_end_seq": 6})
+        self.assertNotIn("SECRET", second.model_dump_json())
+        exact = self.query(seq=8).output.groups[0]
+        self.assertEqual(exact.turn, 2)
+        self.assertEqual([(block.seq, block.type) for block in exact.events], [(8, "user/message")])
+        directory = description(tool_schemas_for_session(self.workflow.events))
+        self.assertIn("第31轮", directory)
+        self.assertIn("已折叠", directory)
+        self.assertLessEqual(len(directory), 1024)
+
+    def test_open_long_turn_pages_cover_every_seq_once(self):
+        self.workflow.append("turn/start", TurnStartEventData(turn_id="a" * 32))
+        self.workflow.append_batch(
+            ("host/normal", NormalHostEventData(source="cli", message="SECRET_HOST"))
+            for _ in range(74)
+        )
+        parent = self.query().output.groups[0]
+        self.assertTrue(parent.collapsed)
+        self.assertEqual((parent.status, parent.count), ("open", 75))
+        start = 1
+        seen = []
+        while start is not None:
+            page = self.query(turn=1, start_seq=start, through_seq=75).output
+            self.assertNotIn("SECRET", page.model_dump_json())
+            children = page.groups[0].events
+            self.assertLessEqual(len(children), 24)
+            seen.extend(block.seq for block in children)
+            if page.next_start_seq is not None:
+                self.assertGreater(page.next_start_seq, start)
+            start = page.next_start_seq
+        self.assertEqual(seen, list(range(1, 76)))
+
+    def test_async_links_omit_task_ids_requests_and_results(self):
+        append_until_accepted(self.workflow)
+        self.workflow.append("async/task/started", AsyncTaskStartedEventData(task_id=TASK))
+        self.workflow.append("async/task/completed", AsyncTaskCompletedEventData(
+            task_id=TASK, result=tool_result_snapshot(ToolResult(status="success", output="SECRET")),
+        ))
+        output = self.query().output
+        blocks = output.groups[0].events
+        self.assertEqual(blocks[5].details["call_seq"], 5)
+        self.assertEqual(blocks[-1].details["accepted_seq"], 6)
+        for value in ("1+1", TASK, "SECRET"):
+            self.assertNotIn(value, output.model_dump_json())
+        self.workflow.append_batch(
+            ("host/normal", NormalHostEventData(source="cli", message="notice"))
+            for _ in range(24)
+        )
+        folded = self.query().output.groups[0]
+        self.assertTrue(folded.collapsed)
+        self.assertEqual(folded.tool_call_count, 1)
+        self.assertIn("工具调用1次", description(tool_schemas_for_session(self.workflow.events)))
+
+    def test_binding_invalid_ranges_and_empty_session(self):
+        empty = self.query().output
+        self.assertEqual((empty.groups, empty.turn_count, empty.through_seq), ([], 0, 0))
+        completed(self.workflow)
+        call = ToolCall(id="q", name="list_session_events", arguments={})
+        self.assertEqual(tool_retry_safety(call), "safe")
+        for kwargs in (
+            {},
+            {"session_id": "0" * 32, "session_events": self.workflow.events},
+            {"session_id": self.workflow.session_id, "session_events": self.workflow.events[1:]},
+        ):
+            result = ToolMessage.model_validate_json(call_tool(call, **kwargs)).result
+            self.assertEqual(result.status, "denied")
+        for arguments in (
+            {"session_id": self.workflow.session_id}, {"path": "x"}, {"turn": 0},
+            {"seq": True}, {"turn": 1, "seq": 3}, {"limit": 33}, {"through_seq": 7},
+            {"start_seq": 2}, {"turn": 2}, {"seq": 7}, {"turn": 1, "start_seq": 7},
+        ):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(self.query(**arguments).status, "error")
+
+    def test_legacy_unknown_catalog_call_replays_but_new_calls_require_safe(self):
+        call = ToolCall(id="old", name="list_session_events", arguments={})
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root) / "session"
+            with SessionEventWorkflow(storage_directory=directory) as old:
+                turn, _ = begin(old, [call])
+                event = ToolCallEventData(
+                    turn_id=turn, step=0, call=tool_call_snapshot(call), retry_safety="inspect_external",
+                )
+                with self.assertRaises(SessionEventError):
+                    old.append("tool/call", event)
+                with patch("app.workflow.tool_retry_safety", return_value="inspect_external"):
+                    old.append("tool/call", event)
+            with SessionEventWorkflow(storage_directory=directory) as restored:
+                self.assertEqual(restored.unresolved_external_calls(), (event,))
+                restored.resolve_tool_outcome(call.id, applied=False, evidence="旧版本没有此工具")
+                completed(restored)
+            with SessionEventWorkflow(storage_directory=directory) as reopened:
+                self.assertFalse(reopened.unresolved_external_calls())

@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -82,6 +82,7 @@ from app.schemas import (
 )
 from app.recovery import RecoveryToolRuntime
 from app.skills import SkillRuntime, build_skill_catalog_message
+from app.tool_loop import TOOL_REPEAT_LIMIT, ToolLoopGuard
 from app.workflow import (
     ConfirmationCallback,
     FileApprovalWorkflow,
@@ -96,11 +97,11 @@ from app.workflow import (
     runtime_async_events,
 )
 from tool.registry import (
-    TOOLSCHEMAS,
     AsyncToolPreparationError,
     call_tool,
     is_async_tool_call,
     prepare_async_tool_call,
+    tool_schemas_for_session,
 )
 
 
@@ -129,7 +130,7 @@ class AgentModelProtocolError(AgentProtocolError):
 
 
 class AgentLoopLimitError(AgentError):
-    """模型连续调用工具，超过了本次任务允许的轮次。"""
+    """检测到重复无效调用，或超过本次任务允许的轮次。"""
 
 
 class AgentRequestError(AgentError):
@@ -522,7 +523,7 @@ class CodingAgent:
         settings: Settings,
         *,
         system_prompt: str | None = None,
-        max_tool_rounds: int = 8,
+        max_tool_rounds: int | None = None,
         max_plan_clarifications: int = 5,
         permission_mode: PermissionMode = DEFAULT_PERMISSION_MODE,
         confirmation_callback: ConfirmationCallback | None = None,
@@ -533,10 +534,11 @@ class CodingAgent:
         observability: Observability | None = None,
         execution_runtime: ExecutionToolRuntime | None = None,
     ) -> None:
-        if isinstance(max_tool_rounds, bool) or not isinstance(max_tool_rounds, int):
-            raise TypeError("max_tool_rounds 必须是整数。")
-        if max_tool_rounds < 0:
-            raise ValueError("max_tool_rounds 不能小于 0。")
+        if max_tool_rounds is not None:
+            if isinstance(max_tool_rounds, bool) or not isinstance(max_tool_rounds, int):
+                raise TypeError("max_tool_rounds 必须是整数或 None。")
+            if max_tool_rounds < 0:
+                raise ValueError("max_tool_rounds 不能小于 0。")
         if (
             type(max_plan_clarifications) is not int
             or not 1 <= max_plan_clarifications <= 10
@@ -619,7 +621,7 @@ class CodingAgent:
             self._skill_catalog_message = build_skill_catalog_message(
                 self._skill_runtime.catalog
             )
-            self._messages = list(self._session.project_messages(self._system_prompt))
+            self._context = self._session.project_context(self._system_prompt)
         except Exception:
             tasks = getattr(self, "_tasks", None)
             if tasks is not None:
@@ -699,7 +701,7 @@ class CodingAgent:
     @property
     def messages(self) -> tuple[Message, ...]:
         """返回事件投影的只读快照。"""
-        return tuple(message.model_copy(deep=True) for message in self._messages)
+        return tuple(message.model_copy(deep=True) for message in self._context.messages)
 
     @property
     def session_events(self) -> tuple[SessionEvent, ...]:
@@ -710,7 +712,7 @@ class CodingAgent:
         return self._session.recovery_report
 
     @property
-    def max_tool_rounds(self) -> int:
+    def max_tool_rounds(self) -> int | None:
         return self._max_tool_rounds
 
     @property
@@ -743,10 +745,10 @@ class CodingAgent:
 
     def _refresh_messages(self) -> None:
         try:
-            self._messages = list(self._session.project_messages(
+            self._context = self._session.project_context(
                 self._system_prompt,
                 allow_incomplete_tool_tail=True,
-            ))
+            )
         except SessionEventError:
             self._mark_failed()
             raise AgentSessionError("会话上下文无法安全重建。") from None
@@ -802,12 +804,14 @@ class CodingAgent:
         self._commit("turn/end", TurnEndEventData(turn_id=turn_id, kind=kind))
 
     def to_sdk_messages(self) -> list[dict[str, Any]]:
-        return [message_to_sdk(message) for message in self._messages]
+        return self._request_context_messages(self._context.messages, include_skills=False)
 
-    def _request_context_messages(self) -> list[dict[str, Any]]:
+    def _request_context_messages(
+        self, history: tuple[Message, ...], *, include_skills: bool = True
+    ) -> list[dict[str, Any]]:
         """Build an SDK-only view; the Skill catalog is never persisted/projected."""
-        messages = self.to_sdk_messages()
-        if self._skill_catalog_message is not None:
+        messages = [message_to_sdk(message) for message in history]
+        if include_skills and self._skill_catalog_message is not None:
             insertion = 1 if messages and messages[0].get("role") == "system" else 0
             messages.insert(
                 insertion,
@@ -887,13 +891,43 @@ class CodingAgent:
         )
         completed_tool_rounds = 0
         step = 0
+        guard = ToolLoopGuard(after_seq=self._context.through_seq, max_period=_MAX_STREAM_TOOL_CALLS)
+
+        def check_tool_limits(remaining: Sequence[ToolCall] = ()) -> None:
+            if guard.observe(self._context.events):
+                reason = f"检测到 {TOOL_REPEAT_LIMIT} 次重复无效的工具调用，已停止本轮。请核对工具结果后再试。"
+            elif (
+                remaining and self._max_tool_rounds is not None
+                and completed_tool_rounds >= self._max_tool_rounds
+            ):
+                reason = "模型工具调用超过最大轮次。"
+            else:
+                return
+            for call in remaining:
+                self._commit_tool_result(
+                    turn_id=turn_id,
+                    step=step,
+                    call_id=call.id,
+                    result=_tool_protocol_error(call.id, reason + "本次调用未执行。").result,
+                    recovery_status="not_started",
+                )
+            self._finish_boundaries(turn_id, step, "error")
+            raise AgentLoopLimitError(reason)
 
         while True:
             self._commit("step/start", StepStartEventData(turn_id=turn_id, step=step))
-            request_context_seq = self._session.events[-1].seq
+            # 等待后台任务时可能收到第三次重复终态，先检查再请求模型。
+            check_tool_limits()
+            # 目录和本步骤的查询共享同一份不可变前缀，排除查询自身产生的事件。
+            context = self._context
+            request_events = context.events
             snapshots: list[AssistantStreamSnapshot] = []
             try:
-                collected = self._request_model(on_text_delta, snapshots)
+                collected = self._request_model(
+                    on_text_delta, snapshots,
+                    messages=self._request_context_messages(context.request_messages),
+                    session_events=request_events,
+                )
                 assistant = _parse_assistant_message(collected.message)
                 if not assistant.tool_calls and (
                     not isinstance(assistant.content, str) or not assistant.content.strip()
@@ -931,8 +965,9 @@ class CodingAgent:
             )
 
             if not assistant.tool_calls:
+                check_tool_limits()
                 active_tasks, unseen_terminal = self._turn_async_followup_state(
-                    turn_id, after_seq=request_context_seq
+                    turn_id, after_seq=context.through_seq
                 )
                 if not active_tasks and not unseen_terminal:
                     self._finish_boundaries(turn_id, step, "completed")
@@ -946,32 +981,18 @@ class CodingAgent:
                 if active_tasks:
                     with self._status_wait("waiting_async"):
                         self._wait_for_turn_async_tasks(
-                            turn_id, urgent_after_seq=waiting_boundary.seq
+                            turn_id, urgent_after_seq=waiting_boundary.seq, guard=guard
                         )
                 if on_text_delta is not None:
                     on_text_delta("\n")
                 step += 1
                 continue
 
-            if completed_tool_rounds >= self._max_tool_rounds:
-                for call in assistant.tool_calls:
-                    result = _tool_protocol_error(
-                        call.id, "已达到工具调用轮次上限，本次调用未执行。"
-                    ).result
-                    self._commit_tool_result(
-                        turn_id=turn_id,
-                        step=step,
-                        call_id=call.id,
-                        result=result,
-                        recovery_status="not_started",
-                    )
-                self._finish_boundaries(turn_id, step, "error")
-                raise AgentLoopLimitError("模型工具调用超过最大轮次。")
-
             if assistant.content and on_text_delta is not None:
                 on_text_delta("\n")
 
             for index, tool_call in enumerate(assistant.tool_calls):
+                check_tool_limits(assistant.tool_calls[index:])
                 safety = tool_retry_safety(tool_call)
                 if self._session.requires_external_resolution(tool_call):
                     tool_message = _tool_protocol_error(
@@ -1114,6 +1135,10 @@ class CodingAgent:
                         observability=self._observability,
                         async_task_manager=self._tasks,
                         session_id=self._session.session_id,
+                        session_events=request_events if tool_call.name == "list_session_events" else None,
+                        session_context=(
+                            context if tool_call.name in {"search_session_events", "read_session_events"} else None
+                        ),
                         recovery_runtime=self._recovery_runtime,
                         skill_runtime=self._skill_runtime,
                         skill_step=step,
@@ -1154,6 +1179,7 @@ class CodingAgent:
                     call_id=tool_call.id,
                     result=tool_message.result,
                 )
+            check_tool_limits()
             self._commit(
                 "step/end", StepEndEventData(turn_id=turn_id, step=step, kind="completed")
             )
@@ -1187,13 +1213,13 @@ class CodingAgent:
         return active, unseen_terminal
 
     def _wait_for_turn_async_tasks(
-        self, turn_id: str, *, urgent_after_seq: int
+        self, turn_id: str, *, urgent_after_seq: int, guard: ToolLoopGuard
     ) -> None:
         """Wait for task terminal state, or yield promptly to a new urgent host event."""
         while True:
             self._dispatcher.flush()
             self._refresh_messages()
-            if any(
+            if guard.observe(self._context.events) or any(
                 event.seq > urgent_after_seq and event.type == "host/urgent"
                 for event in self._session.events
             ):
@@ -1236,7 +1262,7 @@ class CodingAgent:
         try:
             self._begin_status_run("plan")
             request_prompt = build_plan_request_prompt(prompt)
-            planning_messages = self._request_context_messages()
+            planning_messages = self._request_context_messages(self._context.request_messages)
             planning_messages.append({"role": "user", "content": request_prompt})
             answers: list[tuple[PlanClarificationQuestion, int]] = []
             seen_question_ids: set[str] = set()
@@ -1252,7 +1278,7 @@ class CodingAgent:
                         None,
                         snapshots,
                         allow_tools=False,
-                        messages=planning_messages,
+                        messages=deepcopy(planning_messages),
                         response_format={"type": "json_object"},
                     )
                     assistant = _parse_assistant_message(collected.message)
@@ -1368,8 +1394,9 @@ class CodingAgent:
         self, on_text_delta: StreamCallback | None = None,
         snapshots: list[AssistantStreamSnapshot] | None = None,
         *,
+        messages: list[dict[str, Any]],
         allow_tools: bool = True,
-        messages: list[dict[str, Any]] | None = None,
+        session_events: tuple[SessionEvent, ...] = (),
         response_format: dict[str, str] | None = None,
     ) -> _CollectedStream:
         if self._failed:
@@ -1383,17 +1410,13 @@ class CodingAgent:
         try:
             request = {
                 "model": self._settings.model,
-                "messages": (
-                    self._request_context_messages()
-                    if messages is None
-                    else deepcopy(messages)
-                ),
+                "messages": messages,
                 "stream": True,
             }
             if response_format is not None:
                 request["response_format"] = response_format
             if allow_tools:
-                request.update(tools=TOOLSCHEMAS, tool_choice="auto")
+                request.update(tools=tool_schemas_for_session(session_events), tool_choice="auto")
             response_stream = self._client.chat.completions.create(**request)
             with self._generation_lock:
                 if self._failed or generation != self._generation or cancelled.is_set():

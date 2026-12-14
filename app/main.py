@@ -1009,10 +1009,11 @@ def main(argv: list[str] | None = None) -> int:
 
         def show_status() -> None:
             assert settings is not None and selected_session is not None
-            rounds = agent.max_tool_rounds if agent is not None else 8
+            rounds = agent.max_tool_rounds if agent is not None else None
             plan_rounds = agent.max_plan_clarifications if agent is not None else 5
             waiting = queued_items()
             from app.agent_status import project_agent_status
+            from app.tool_loop import TOOL_REPEAT_LIMIT
 
             assert session_workflow is not None
             status = (
@@ -1059,7 +1060,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"tasks_active={status.task_counts.active}; tasks_total={status.task_counts.total}; "
                 f"recovery_pending={status.pending_recovery_count}; "
                 f"timeout={settings.timeout_seconds:g}s; retries={settings.max_retries}; "
-                f"max_tool_rounds={rounds} (单用户轮的含工具 assistant step 上限); "
+                f"max_tool_rounds={rounds if rounds is not None else 'unlimited (无固定上限)'}; "
+                f"防循环=重复无效工具调用 {TOOL_REPEAT_LIMIT} 次停止本轮; "
                 f"max_plan_clarifications={plan_rounds}; "
                 f"execution_backend={resolved_execution_backend}{sandbox_status}",
                 waiting,

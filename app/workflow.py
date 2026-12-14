@@ -39,17 +39,27 @@ from app.schemas import (
     AssistantMessage,
     AssistantMessageEventData,
     AssistantStreamSnapshot,
+    AsyncTaskStatusOutput,
     CompactionSummaryEventData,
     ControlHostEventData,
     FileApprovalState,
     FileApprovalStatus,
+    InspectRecoveryOutput,
+    ListSessionEventsOutput,
+    LoadSkillOutput,
     Message,
     NormalHostEventData,
+    ReadSessionEventsOutput,
+    ReadSessionTurnOutput,
+    ReadSkillResourceOutput,
     RecoveredToolState,
     RecoveryResolutionEventData,
     ResolveRecoveryArguments,
+    ResolveRecoveryOutput,
+    SearchSessionEventsOutput,
     SessionAssistantMessageSnapshot,
     SessionEvent,
+    SessionEventType,
     SessionEventStructuredView,
     SessionRecoveryReport,
     SessionToolCallSnapshot,
@@ -597,11 +607,13 @@ _EVENT_DATA_MODELS: dict[str, type[BaseModel]] = {
     "host/control": ControlHostEventData,
     "compaction/summary": CompactionSummaryEventData,
 }
+SESSION_HISTORY_TOOLS = frozenset({"list_session_events", "search_session_events", "read_session_events"})
 _DIRECT_RETRY_TOOLS = frozenset(
     {
         "read_file", "list_files", "grep", "list_pending_changes",
         "code_interpreter", "web_fetch", "web_search", "get_async_task",
         "inspect_recovery", "resolve_recovery", "load_skill", "read_skill_resource",
+        *SESSION_HISTORY_TOOLS,
     }
 )
 _DIRECT_RETRY_SHELL_COMMANDS = frozenset({"compileall", "validate_json"})
@@ -778,7 +790,9 @@ def _read_exact_file(path: Path, expected: os.stat_result, *, maximum: int) -> b
         os.close(descriptor)
 
 
-def _validate_session_sequence(events: Iterable[SessionEvent]) -> None:
+def _validate_session_sequence(
+    events: Iterable[SessionEvent], *, committed_count: int
+) -> None:
     """验证轮/步骤/工具关联；允许最后一轮因崩溃保持打开。"""
     sequence = tuple(events)
     current_turn: str | None = None
@@ -787,7 +801,7 @@ def _validate_session_sequence(events: Iterable[SessionEvent]) -> None:
     user_seen = False
     assistant_for_step = False
     assistant_calls: dict[tuple[str, int, str], SessionToolCallSnapshot] = {}
-    top_calls: set[tuple[str, int, str]] = set()
+    top_calls: dict[tuple[str, int, str], ToolCallEventData] = {}
     results: dict[tuple[str, int, str], str] = {}
     result_statuses: dict[tuple[str, int, str], str] = {}
     resolved: set[tuple[str, int, str]] = set()
@@ -859,9 +873,16 @@ def _validate_session_sequence(events: Iterable[SessionEvent]) -> None:
                 or key in results
             ):
                 raise ValueError("顶层工具调用与模型请求不匹配")
-            if data.retry_safety != tool_retry_safety(data.call):
+            # 注册目录工具前，模型也可能提出该名称的未知调用。仅在已提交前缀
+            # 允许旧的保守分类，并沿用其原有恢复义务；新增调用必须使用当前分类。
+            legacy_catalog = (
+                event.seq <= committed_count
+                and data.call.name in SESSION_HISTORY_TOOLS
+                and data.retry_safety == "inspect_external"
+            )
+            if not legacy_catalog and data.retry_safety != tool_retry_safety(data.call):
                 raise ValueError("工具恢复风险分类不正确")
-            top_calls.add(key)
+            top_calls[key] = data
         elif isinstance(data, ToolResultEventData):
             key = (data.turn_id, data.step, data.call_id)
             expected = assistant_calls.get(key)
@@ -893,7 +914,7 @@ def _validate_session_sequence(events: Iterable[SessionEvent]) -> None:
                 or expected is None
                 or expected.name != data.tool_name
                 or expected.arguments_json != data.request_json
-                or data.retry_safety != tool_retry_safety(expected)
+                or data.retry_safety != top_calls[key].retry_safety
             ):
                 raise ValueError("后台任务接受事件与工具调用不匹配")
             async_tasks[data.task_id] = data
@@ -1055,7 +1076,8 @@ def _validate_session_sequence(events: Iterable[SessionEvent]) -> None:
                     results.get(key) != "outcome_unknown"
                     and key not in async_unknown_calls
                 )
-                or tool_retry_safety(expected) != "inspect_external"
+                or key not in top_calls
+                or top_calls[key].retry_safety != "inspect_external"
             ):
                 raise ValueError("外部状态结论没有对应的未知修改")
             resolved.add(key)
@@ -1085,6 +1107,59 @@ def _validate_session_sequence(events: Iterable[SessionEvent]) -> None:
             summaries = [(a, b) for a, b in summaries if not (start <= a and b <= end)]
             summaries.append((start, end))
     # current_turn/open_step 是合法崩溃尾部，由恢复流程只追加闭合。
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryEntry:
+    """投影允许查阅的内容。只保留正文或已验证的普通工具结果。"""
+
+    seq: int
+    turn: int | None
+    type: SessionEventType
+    content: str | ToolResult
+    replace_start_seq: int | None = None
+    replace_end_seq: int | None = None
+
+
+@dataclass(frozen=True)
+class SessionContext:
+    """在同一次投影中生成宿主记录、当前请求和可检索历史。"""
+
+    session_id: str
+    events: tuple[SessionEvent, ...]
+    projected_seqs: tuple[int, ...]
+    messages: tuple[Message, ...]
+    request_messages: tuple[Message, ...]
+    history: tuple[HistoryEntry, ...]
+
+    @property
+    def through_seq(self) -> int:
+        return len(self.events)
+
+
+def _mask_stale_history(request: list[Message], history: list[HistoryEntry]) -> None:
+    """中断任务继续时，先前读过的原文或摘要可能已被新的摘要覆盖。"""
+    visible = None
+    for index, message in enumerate(request):
+        if not isinstance(message, ToolMessage):
+            continue
+        output = message.result.output
+        if isinstance(output, ReadSessionEventsOutput):
+            references = [block.seq for block in output.blocks]
+        elif isinstance(output, ReadSessionTurnOutput):
+            # 仅含元数据的续页也由该轮的用户消息或当前替代摘要控制可见性。
+            references = [output.source_seq]
+        elif isinstance(output, SearchSessionEventsOutput):
+            references = [hit.seq for hit in output.hits]
+        else:
+            continue
+        if visible is None:
+            visible = {entry.seq for entry in history}
+        if any(seq not in visible for seq in references):
+            request[index] = ToolMessage(
+                tool_call_id=message.tool_call_id,
+                result=ToolResult(status="error", error="历史引用已失效，请重新检索。"),
+            )
 
 
 class SessionEventWorkflow:
@@ -1623,7 +1698,7 @@ class SessionEventWorkflow:
                 raise OSError("会话事件不是规范无损 JSON")
             loaded.append(event)
         try:
-            _validate_session_sequence(loaded)
+            _validate_session_sequence(loaded, committed_count=len(loaded))
         except ValueError:
             raise OSError("会话事件状态机无效") from None
         self._events = loaded
@@ -1695,7 +1770,8 @@ class SessionEventWorkflow:
                     )
                 # 整批状态转换必须在任何文件发布之前成功。
                 _validate_session_sequence(
-                    (*self._events, *(event for event, _payload in prepared))
+                    (*self._events, *(event for event, _payload in prepared)),
+                    committed_count=len(self._events),
                 )
             except (ValidationError, ValueError, TypeError, SessionEventError):
                 raise SessionEventError("待追加事件批次不符合会话状态机。") from None
@@ -1779,12 +1855,32 @@ class SessionEventWorkflow:
             arguments=json.loads(snapshot.arguments_json, parse_constant=_reject_json_constant),
         )
 
+    def project_context(
+        self,
+        system_prompt: str,
+        *,
+        allow_incomplete_tool_tail: bool = False,
+    ) -> SessionContext:
+        """在投影结束前阻止写入，使模型请求和历史查询都读取同一份前缀。"""
+        with self._thread_lock:
+            return self._project_context(
+                system_prompt, allow_incomplete_tool_tail=allow_incomplete_tool_tail
+            )
+
     def project_messages(
         self,
         system_prompt: str,
         *,
         allow_incomplete_tool_tail: bool = False,
     ) -> tuple[Message, ...]:
+        """宿主使用的完整消息投影。"""
+        return self.project_context(
+            system_prompt, allow_incomplete_tool_tail=allow_incomplete_tool_tail
+        ).messages
+
+    def _project_context(
+        self, system_prompt: str, *, allow_incomplete_tool_tail: bool
+    ) -> SessionContext:
         """从不可变事件重建 SDK 上下文；最新摘要在投影层遮蔽旧事件。
 
         Chat Completions 要求含 ``tool_calls`` 的 assistant 后紧跟该组的
@@ -1793,7 +1889,7 @@ class SessionEventWorkflow:
         工具组闭合后按原顺序释放。持久化事件本身不会被改写。
         """
         shadowed: set[int] = set()
-        replacements: dict[int, CompactionSummaryEventData] = {}
+        replacements: dict[int, SessionEvent] = {}
         revoked_turns = self._revoked_model_turns()
         pending_recovery_keys = {
             (item.turn_id, item.step, item.call.id)
@@ -1807,8 +1903,23 @@ class SessionEventWorkflow:
             if isinstance(event.data, AsyncTaskAcceptedEventData)
         }
         projected_recovery_keys: set[tuple[str, int, str]] = set()
+        # 只沿用连续中断的任务。普通结束和失败结束都关闭旧请求。
+        closed_through = 0
+        latest_step = 0
+        last_request = 0
+        mutation_in_task = False
+        check_previous_mutation = False
         for event in self._events:
-            if event.type == "compaction/summary":
+            if event.type == "step/start":
+                latest_step = event.seq
+            elif isinstance(event.data, ToolCallEventData) and event.data.retry_safety == "inspect_external":
+                mutation_in_task = True
+            elif isinstance(event.data, TurnEndEventData) and event.data.kind != "interrupted":
+                closed_through = event.seq
+                last_request = latest_step
+                check_previous_mutation = mutation_in_task and event.data.kind == "error"
+                mutation_in_task = False
+            elif event.type == "compaction/summary":
                 data = event.data
                 assert isinstance(data, CompactionSummaryEventData)
                 if data.replace_end_seq >= event.seq:
@@ -1824,19 +1935,33 @@ class SessionEventWorkflow:
                     if data.replace_start_seq <= previous_start <= data.replace_end_seq:
                         replacements.pop(previous_start)
                 shadowed.update(range(data.replace_start_seq, data.replace_end_seq + 1))
-                replacements[data.replace_start_seq] = data
-        messages: list[Message] = [SystemMessage(content=system_prompt)]
+                replacements[data.replace_start_seq] = event
+        # 0 仅代表系统提示和待核验通知，二者始终进入请求。
+        messages: list[tuple[int, Message]] = [(0, SystemMessage(content=system_prompt))]
+        history: list[HistoryEntry] = []
+        turn = 0
+        in_turn = False
         pending_tool_key: tuple[str, int] | None = None
         pending_tool_ids: frozenset[str] = frozenset()
         seen_tool_ids: set[str] = set()
-        deferred_messages: list[Message] = []
+        deferred_messages: list[tuple[int, Message]] = []
         pending_message_index: int | None = None
 
-        def append_delayable(message: Message) -> None:
+        def append_delayable(seq: int, message: Message) -> None:
             if pending_tool_key is None:
-                messages.append(message)
+                messages.append((seq, message))
             else:
-                deferred_messages.append(message)
+                deferred_messages.append((seq, message))
+
+        def remember_result(event: SessionEvent, result: ToolResult) -> None:
+            # 异步查询的 result_json 可以嵌套任意工具结果，不能作为普通文本放行。
+            if event.seq > closed_through or result.status != "success" or isinstance(result.output, (
+                AsyncTaskStatusOutput, InspectRecoveryOutput, ResolveRecoveryOutput,
+                LoadSkillOutput, ReadSkillResourceOutput, ListSessionEventsOutput,
+                SearchSessionEventsOutput, ReadSessionEventsOutput, ReadSessionTurnOutput,
+            )):
+                return
+            history.append(HistoryEntry(event.seq, turn if in_turn else None, event.type, result))
 
         def close_tool_group_if_complete() -> None:
             nonlocal pending_tool_key, pending_tool_ids, seen_tool_ids
@@ -1852,13 +1977,24 @@ class SessionEventWorkflow:
 
         try:
             for event in self._events:
+                if event.type == "turn/start":
+                    turn += 1
+                    in_turn = True
+                elif event.type == "turn/end":
+                    in_turn = False
                 replacement = replacements.get(event.seq)
                 if replacement is not None:
                     if pending_tool_key is not None:
                         raise SessionEventError(
                             "会话摘要不能跨越未闭合的工具消息组。"
                         )
-                    messages.append(UserMessage(content=f"此前会话摘要：\n{replacement.summary}"))
+                    summary = replacement.data
+                    assert isinstance(summary, CompactionSummaryEventData)
+                    messages.append((event.seq, UserMessage(content=f"此前会话摘要：\n{summary.summary}")))
+                    history.append(HistoryEntry(
+                        replacement.seq, turn, replacement.type, summary.summary,
+                        summary.replace_start_seq, summary.replace_end_seq,
+                    ))
                 if event.seq in shadowed:
                     continue
                 data = event.data
@@ -1868,13 +2004,15 @@ class SessionEventWorkflow:
                             "新用户消息前的工具消息组尚未闭合。"
                         )
                     if data.turn_id in revoked_turns:
-                        messages.append(SystemMessage(content=(
+                        messages.append((event.seq, SystemMessage(content=(
                             f"历史轮 {data.turn_id} 因故障已撤销执行授权；原始用户指令已隔离。"
                             "该轮保留的工具调用和结果仅是已发生的事实，不得继续或重放旧任务。"
                             "已产生的副作用未撤销，未知结果仍必须按现有恢复规则核验。"
-                        )))
+                        ))))
                     else:
-                        messages.append(UserMessage(content=data.message.content))
+                        messages.append((event.seq, UserMessage(content=data.message.content)))
+                        if event.seq <= closed_through:
+                            history.append(HistoryEntry(event.seq, turn, event.type, data.message.content))
                 elif isinstance(data, AssistantMessageEventData):
                     if pending_tool_key is not None:
                         raise SessionEventError(
@@ -1891,7 +2029,9 @@ class SessionEventWorkflow:
                         ],
                         reasoning_content=None if revoked else data.message.reasoning_content,
                     )
-                    messages.append(assistant)
+                    messages.append((event.seq, assistant))
+                    if event.seq <= closed_through and assistant.content:
+                        history.append(HistoryEntry(event.seq, turn, event.type, assistant.content))
                     call_ids = tuple(call.id for call in assistant.tool_calls)
                     if len(call_ids) != len(set(call_ids)):
                         raise SessionEventError("模型工具调用 ID 重复。")
@@ -1911,12 +2051,14 @@ class SessionEventWorkflow:
                     ):
                         raise SessionEventError("工具结果 ID 缺失、重复或不匹配。")
                     result = ToolResult.model_validate_json(data.result.result_json)
-                    messages.append(ToolMessage(tool_call_id=data.call_id, result=result))
+                    messages.append((event.seq, ToolMessage(tool_call_id=data.call_id, result=result)))
+                    if data.turn_id not in revoked_turns:
+                        remember_result(event, result)
                     seen_tool_ids.add(data.call_id)
                     recovery_key = (data.turn_id, data.step, data.call_id)
                     if recovery_key in pending_recovery_keys:
                         projected_recovery_keys.add(recovery_key)
-                        append_delayable(UserMessage(content=(
+                        append_delayable(0, UserMessage(content=(
                             "待 Agent 自主核验的未知工具结果："
                             f"turn_id={data.turn_id} step={data.step} call_id={data.call_id}。"
                             "请先调用 inspect_recovery，不要重放旧调用。"
@@ -1924,7 +2066,9 @@ class SessionEventWorkflow:
                     close_tool_group_if_complete()
                 elif isinstance(data, AsyncTaskCompletedEventData):
                     result = ToolResult.model_validate_json(data.result.result_json)
-                    append_delayable(UserMessage(content=(
+                    if async_recovery_bindings[data.task_id][0] not in revoked_turns:
+                        remember_result(event, result)
+                    append_delayable(event.seq, UserMessage(content=(
                         f"{event.display_marker}\n后台工具任务已完成。\n"
                         f"task_id={data.task_id}\nresult={result.model_dump_json()}"
                     )))
@@ -1934,7 +2078,7 @@ class SessionEventWorkflow:
                         if data.result is None
                         else f"\nresult={ToolResult.model_validate_json(data.result.result_json).model_dump_json()}"
                     )
-                    append_delayable(UserMessage(content=(
+                    append_delayable(event.seq, UserMessage(content=(
                         f"{event.display_marker}\n后台工具任务失败。\n"
                         f"task_id={data.task_id}\nrecovery_status={data.recovery_status}"
                         f"\nerror={data.error}{result_text}"
@@ -1943,19 +2087,19 @@ class SessionEventWorkflow:
                     if recovery_key in pending_recovery_keys:
                         assert recovery_key is not None
                         projected_recovery_keys.add(recovery_key)
-                        append_delayable(UserMessage(content=(
+                        append_delayable(0, UserMessage(content=(
                             "待 Agent 自主核验的未知后台工具结果："
                             f"turn_id={recovery_key[0]} step={recovery_key[1]} "
                             f"call_id={recovery_key[2]}。"
                             "请先调用 inspect_recovery，不要重放旧调用。"
                         )))
                 elif isinstance(data, AsyncTaskCancelledEventData):
-                    append_delayable(UserMessage(content=(
+                    append_delayable(event.seq, UserMessage(content=(
                         f"{event.display_marker}\n后台工具任务已取消。\n"
                         f"task_id={data.task_id}\nreason={data.reason}"
                     )))
                 elif isinstance(data, (NormalHostEventData, UrgentHostEventData)):
-                    append_delayable(UserMessage(content=(
+                    append_delayable(event.seq, UserMessage(content=(
                         f"{event.display_marker}\n宿主事件：{data.message}\n"
                         f"source={data.source}\ndetails={data.details_json}"
                     )))
@@ -1965,13 +2109,13 @@ class SessionEventWorkflow:
                     if data.source == MODEL_GUARD_SOURCE:
                         # Local latch controls are audit data, never user input.
                         continue
-                    append_delayable(UserMessage(content=(
+                    append_delayable(event.seq, UserMessage(content=(
                         f"{event.display_marker}\n宿主控制事件：{data.message}\n"
                         f"source={data.source}\ncommand={data.command}\n"
                         f"details={data.details_json}"
                     )))
                 elif isinstance(data, RecoveryResolutionEventData):
-                    append_delayable(UserMessage(content=(
+                    append_delayable(event.seq, UserMessage(content=(
                         f"Agent 外部状态核验：turn={data.turn_id} step={data.step} "
                         f"call_id={data.call_id}；结论={data.resolution}；证据：{data.evidence}"
                     )))
@@ -1990,18 +2134,41 @@ class SessionEventWorkflow:
                 # the next refresh recomputes from all events and publishes
                 # the whole group atomically once its final result exists.
                 del messages[pending_message_index:]
-                return tuple(messages)
-            raise SessionEventError("会话结束时仍有未闭合的工具消息组。")
+            else:
+                raise SessionEventError("会话结束时仍有未闭合的工具消息组。")
         # 即使显式摘要已遮蔽原工具轮，未解决目标的精确身份也必须留在模型上下文中。
         for turn_id, step, call_id in sorted(
             pending_recovery_keys - projected_recovery_keys
         ):
-            messages.append(UserMessage(content=(
+            messages.append((0, UserMessage(content=(
                 "待 Agent 自主核验的未知工具结果："
                 f"turn_id={turn_id} step={step} call_id={call_id}。"
                 "请先调用 inspect_recovery，不要重放旧调用。"
+            ))))
+        # 闭轮前、最后一次模型请求之后才到达的通知也要传给下一轮。
+        notices = {
+            "host/normal", "host/urgent", "host/control",
+            "async/task/completed", "async/task/failed", "async/task/cancelled",
+        }
+        request = [
+            message for seq, message in messages
+            if seq == 0 or seq > closed_through
+            or (seq > last_request and self._events[seq - 1].type in notices)
+        ]
+        _mask_stale_history(request, history)
+        if check_previous_mutation:
+            request.insert(1, SystemMessage(content=(
+                "上一任务故障前有工具调用可能已产生修改。不得重放旧任务，"
+                "请先核对当前文件和待恢复状态，再按本轮授权操作。"
             )))
-        return tuple(messages)
+        return SessionContext(
+            session_id=self._session_id,
+            events=tuple(self._events),
+            projected_seqs=tuple(seq for seq, _ in messages if seq),
+            messages=tuple(message for _, message in messages),
+            request_messages=tuple(request),
+            history=tuple(history),
+        )
 
     def active_async_task_ids(self) -> tuple[str, ...]:
         """返回事件流中已接受但尚无终态的后台任务。"""

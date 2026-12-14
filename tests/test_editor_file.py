@@ -545,7 +545,7 @@ class EditorFileTests(unittest.TestCase):
     def test_tool_schema_is_generated_from_editor_arguments(self):
         self.assertEqual(
             [item["function"]["name"] for item in TOOLSCHEMAS],
-            ["read_file", "editor_file", "list_files", "grep", "write_file", "list_pending_changes", "apply_pending_change", "inspect_recovery", "resolve_recovery", "load_skill", "read_skill_resource", "bash_shell", "code_interpreter", "web_fetch", "web_search", "get_async_task", "cancel_async_task"],
+            ["read_file", "editor_file", "list_files", "grep", "write_file", "list_pending_changes", "apply_pending_change", "inspect_recovery", "resolve_recovery", "load_skill", "read_skill_resource", "bash_shell", "code_interpreter", "web_fetch", "web_search", "get_async_task", "cancel_async_task", "list_session_events", "search_session_events", "read_session_events"],
         )
         schema = next(
             item for item in TOOLSCHEMAS if item["function"]["name"] == "editor_file"

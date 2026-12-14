@@ -43,7 +43,7 @@ class Transcript(io.StringIO):
 
 
 class CommandQueueTests(unittest.TestCase):
-    def run_cli(self, client, script, *, releases=(), max_tool_rounds=8):
+    def run_cli(self, client, script, *, releases=(), max_tool_rounds=None):
         from app import main as main_module
 
         inputs, reads, completed = Queue(), Queue(), Queue()
@@ -254,6 +254,40 @@ class CommandQueueTests(unittest.TestCase):
         self.assertEqual(prompts, ["ORIGINAL_SEARCH", "重新尝试"])
         self.assertIn("模型工具调用超过最大轮次", output)
         self.assertIn("开始执行 #1：重新尝试", output)
+        self.assertNotIn("已取消待执行命令", output)
+
+    def test_default_guard_stops_only_the_loop_and_preserves_the_queue(self):
+        release = Event()
+
+        def first():
+            if not release.wait(5):
+                raise AssertionError("waiting for queued request")
+            yield from reply(calls=[("first", "list_session_events", "{}")])
+
+        client = FakeClient([
+            first(),
+            reply(calls=[("second", "list_session_events", "{}")]),
+            reply(calls=[("third", "list_session_events", "{}")]),
+            reply(content="NEXT_TASK_DONE"),
+        ])
+
+        def script(send, output, completed, service, _agents):
+            send("/status")
+            output.wait_for("max_tool_rounds=unlimited")
+            send("重复查看目录")
+            send("下一个任务")
+            output.wait_for("已排队 #1")
+            release.set()
+            completed.get(timeout=5)
+            completed.get(timeout=5).result()
+            output.wait_for("NEXT_TASK_DONE")
+            self.assertEqual(service.state, "ready")
+            send("exit")
+
+        prompts, output = self.run_cli(client, script, releases=(release,))
+        self.assertEqual(prompts, ["重复查看目录", "下一个任务"])
+        self.assertIn("检测到 3 次重复无效的工具调用", output)
+        self.assertIn("开始执行 #1：下一个任务", output)
         self.assertNotIn("已取消待执行命令", output)
 
     def test_status_during_approval_does_not_replace_approval_or_become_a_task(self):

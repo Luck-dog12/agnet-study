@@ -332,6 +332,7 @@ class SearchToolTests(unittest.TestCase):
                 "resolve_recovery", "load_skill", "read_skill_resource",
                 "bash_shell", "code_interpreter",
                 "web_fetch", "web_search", "get_async_task", "cancel_async_task",
+                "list_session_events", "search_session_events", "read_session_events",
             ],
         )
         models = {"list_files": ListFilesArguments, "grep": GrepArguments}

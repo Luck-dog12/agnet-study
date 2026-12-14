@@ -43,7 +43,8 @@ _REGISTERED_TOOL_NAMES = frozenset(
         "get_async_task", "cancel_async_task",
         "web_fetch", "web_search",
         "inspect_recovery", "resolve_recovery",
-        "load_skill", "read_skill_resource",
+        "load_skill", "read_skill_resource", "list_session_events",
+        "search_session_events", "read_session_events",
     }
 )
 

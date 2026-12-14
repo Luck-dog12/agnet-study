@@ -61,6 +61,7 @@ class RegistryAndPolicyTests(unittest.TestCase):
             "resolve_recovery", "load_skill", "read_skill_resource",
             "bash_shell", "code_interpreter",
             "web_fetch", "web_search", "get_async_task", "cancel_async_task",
+            "list_session_events", "search_session_events", "read_session_events",
         ]
         self.assertEqual(list(registry._REGISTRY), expected)
         self.assertEqual([item["function"]["name"] for item in TOOLSCHEMAS], expected)

@@ -70,7 +70,7 @@ class FailedContextTests(unittest.TestCase):
         self.assertEqual(agent.run("new request"), "new")
         self.assertNotIn("PRIVATE_FAILED_PLAN", str(client.completions.requests[-1]))
 
-    def test_tool_limit_preserves_task_and_accepts_a_normal_retry(self):
+    def test_tool_limit_retains_old_request_in_history_only(self):
         agent, client = self.make_agent([
             reply(calls=[("one", "read_file", '{"path":"a"}')]),
             reply(calls=[("two", "read_file", '{"path":"b"}')]),
@@ -84,7 +84,8 @@ class FailedContextTests(unittest.TestCase):
                 agent.run("ORIGINAL_TASK_REACHING_TOOL_LIMIT")
             self.assertEqual(agent.run("重新尝试"), "retried normally")
             tool.assert_called_once()
-        self.assertIn("ORIGINAL_TASK_REACHING_TOOL_LIMIT", str(client.completions.requests[-1]))
+        self.assertNotIn("ORIGINAL_TASK_REACHING_TOOL_LIMIT", str(client.completions.requests[-1]))
+        self.assertIn("ORIGINAL_TASK_REACHING_TOOL_LIMIT", str(agent.to_sdk_messages()))
 
     def test_model_failure_preserves_tool_facts_but_not_reviving_summary(self):
         agent, client = self.make_agent([
@@ -107,9 +108,13 @@ class FailedContextTests(unittest.TestCase):
         sent = client.completions.requests[-1]["messages"]
         self.assertNotIn("FAILED_WRITE_AND_CONTINUE", str(sent))
         self.assertNotIn("OLD_ASSISTANT_PLAN", str(sent))
-        self.assertIn("FILE_ALREADY_WRITTEN", str(sent))
-        tool_index = next(index for index, message in enumerate(sent) if message["role"] == "tool")
-        self.assertEqual(sent[tool_index - 1]["tool_calls"][0]["id"], "written")
+        self.assertIn("可能已产生修改", str(sent))
+        self.assertNotIn("FILE_ALREADY_WRITTEN", str(sent))
+        self.assertNotIn("made.txt", str(sent))
+        audit = agent.to_sdk_messages()
+        self.assertIn("FILE_ALREADY_WRITTEN", str(audit))
+        tool_index = next(index for index, message in enumerate(audit) if message["role"] == "tool")
+        self.assertEqual(audit[tool_index - 1]["tool_calls"][0]["id"], "written")
 
     def test_unknown_mutation_still_requires_existing_recovery_check(self):
         agent, _ = self.make_agent([

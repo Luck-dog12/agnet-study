@@ -919,7 +919,7 @@ class AgentTests(unittest.TestCase):
             },
         )
 
-    def test_multiple_user_turns_send_complete_history(self):
+    def test_completed_turn_stays_in_host_history_and_off_the_next_request(self):
         agent, client = self.agent([
             reply(content="第一轮回答"),
             reply(content="第二轮回答"),
@@ -927,8 +927,12 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(agent.ask("第一问"), "第一轮回答")
         self.assertEqual(agent.ask("第二问"), "第二轮回答")
         self.assertEqual(
-            [item["role"] for item in client.completions.requests[1]["messages"]],
-            ["system", "user", "assistant", "user"],
+            client.completions.requests[1]["messages"][1:],
+            [{"role": "user", "content": "第二问"}],
+        )
+        self.assertEqual(
+            [item["content"] for item in agent.to_sdk_messages()[1:]],
+            ["第一问", "第一轮回答", "第二问", "第二轮回答"],
         )
 
     def test_client_failure_is_sanitized(self):
