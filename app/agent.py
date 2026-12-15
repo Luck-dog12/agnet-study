@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import wait
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -48,7 +49,7 @@ from app.async_tasks import (
     AsyncTaskSnapshot,
     AsyncTaskStatus,
 )
-from app.daemon_executor import start_daemon_cleanup
+from app.daemon_executor import DaemonExecutor, start_daemon_cleanup
 from app.event_queue import EventDispatcher, EventQueueError
 from app.execution_runtime import ExecutionToolRuntime
 from app.schemas import (
@@ -82,10 +83,11 @@ from app.schemas import (
 )
 from app.recovery import RecoveryToolRuntime
 from app.skills import SkillRuntime, build_skill_catalog_message
-from app.tool_loop import TOOL_REPEAT_LIMIT, ToolLoopGuard
+from app.tool_loop import DEFAULT_PARALLEL_READS, TOOL_REPEAT_LIMIT, ToolLoopGuard
 from app.workflow import (
     ConfirmationCallback,
     FileApprovalWorkflow,
+    SessionContext,
     SessionEventError,
     SessionEventWorkflow,
     ToolConfirmationRequest,
@@ -100,6 +102,7 @@ from tool.registry import (
     AsyncToolPreparationError,
     call_tool,
     is_async_tool_call,
+    is_parallel_read_tool,
     prepare_async_tool_call,
     tool_schemas_for_session,
 )
@@ -524,6 +527,7 @@ class CodingAgent:
         *,
         system_prompt: str | None = None,
         max_tool_rounds: int | None = None,
+        max_parallel_reads: int = DEFAULT_PARALLEL_READS,
         max_plan_clarifications: int = 5,
         permission_mode: PermissionMode = DEFAULT_PERMISSION_MODE,
         confirmation_callback: ConfirmationCallback | None = None,
@@ -539,6 +543,8 @@ class CodingAgent:
                 raise TypeError("max_tool_rounds 必须是整数或 None。")
             if max_tool_rounds < 0:
                 raise ValueError("max_tool_rounds 不能小于 0。")
+        if type(max_parallel_reads) is not int or not 1 <= max_parallel_reads <= 32:
+            raise ValueError("max_parallel_reads 必须是 1..32 的整数。")
         if (
             type(max_plan_clarifications) is not int
             or not 1 <= max_plan_clarifications <= 10
@@ -552,6 +558,7 @@ class CodingAgent:
         self._client = client
         self._settings = settings
         self._max_tool_rounds = max_tool_rounds
+        self._max_parallel_reads = max_parallel_reads
         self._max_plan_clarifications = max_plan_clarifications
         self._permission_lock = Lock()
         self._permission_mode = permission_mode
@@ -716,6 +723,10 @@ class CodingAgent:
         return self._max_tool_rounds
 
     @property
+    def max_parallel_reads(self) -> int:
+        return self._max_parallel_reads
+
+    @property
     def max_plan_clarifications(self) -> int:
         return self._max_plan_clarifications
 
@@ -767,6 +778,8 @@ class CodingAgent:
     def _commit_batch(
         self, pending: tuple[tuple[str, BaseModel], ...]
     ) -> tuple[SessionEvent, ...]:
+        if len(pending) == 1:
+            return (self._commit(*pending[0]),)
         if self._failed:
             raise AgentSessionError("Agent 已停止，拒绝提交迟到事件。")
         try:
@@ -786,16 +799,19 @@ class CodingAgent:
         result: ToolResult,
         recovery_status: str = "recorded",
     ) -> None:
-        self._commit(
-            "tool/result",
-            ToolResultEventData(
-                turn_id=turn_id,
-                step=step,
-                call_id=call_id,
-                result=tool_result_snapshot(result),
-                recovery_status=recovery_status,
-            ),
-        )
+        self._commit_tool_results(turn_id, step, [(call_id, result, recovery_status)])
+
+    def _commit_tool_results(
+        self, turn_id: str, step: int, results: Sequence[tuple[str, ToolResult, str]],
+    ) -> None:
+        """同批结果只校验及刷新一次会话，批内仍逐个持久化独立事件。"""
+        self._commit_batch(tuple(
+            ("tool/result", ToolResultEventData(
+                turn_id=turn_id, step=step, call_id=call_id,
+                result=tool_result_snapshot(result), recovery_status=recovery_status,
+            ))
+            for call_id, result, recovery_status in results
+        ))
 
     def _finish_boundaries(self, turn_id: str, step: int, kind: str) -> None:
         self._commit(
@@ -991,9 +1007,11 @@ class CodingAgent:
             if assistant.content and on_text_delta is not None:
                 on_text_delta("\n")
 
-            for index, tool_call in enumerate(assistant.tool_calls):
-                check_tool_limits(assistant.tool_calls[index:])
-                safety = tool_retry_safety(tool_call)
+            index = 0
+            while index < len(assistant.tool_calls):
+                remaining = assistant.tool_calls[index:]
+                check_tool_limits(remaining)
+                tool_call = remaining[0]
                 if self._session.requires_external_resolution(tool_call):
                     tool_message = _tool_protocol_error(
                         tool_call.id,
@@ -1006,14 +1024,18 @@ class CodingAgent:
                         result=tool_message.result,
                         recovery_status="not_started",
                     )
+                    index += 1
                     continue
-                self._commit(
-                    "tool/call",
-                    ToolCallEventData(
-                        turn_id=turn_id, step=step,
-                        call=tool_call_snapshot(tool_call), retry_safety=safety,
-                    ),
-                )
+                batch = self._next_tool_batch(remaining, guard)
+                index += len(batch)
+                # 整组调用可靠落盘后才能启动任何一个读取。只有宿主线程写会话。
+                self._commit_batch(tuple(
+                    ("tool/call", ToolCallEventData(
+                        turn_id=turn_id, step=step, call=tool_call_snapshot(call),
+                        retry_safety=tool_retry_safety(call),
+                    ))
+                    for call in batch
+                ))
                 if self._failed:
                     raise AgentSessionError("Agent 已停止，拒绝准备迟到工具调用。")
                 if is_async_tool_call(tool_call):
@@ -1052,7 +1074,7 @@ class CodingAgent:
                         call_id=tool_call.id,
                         tool_name=tool_call.name,
                         request_json=canonical_json_snapshot(tool_call.arguments),
-                        retry_safety=safety,
+                        retry_safety=tool_retry_safety(tool_call),
                         resource_kind=prepared.metadata.resource_kind,
                         cancellable=prepared.metadata.cancellable,
                     )
@@ -1120,71 +1142,116 @@ class CodingAgent:
                             ),
                         )
                     continue
-                try:
-                    if self._failed:
-                        raise AgentSessionError("Agent 已停止，拒绝执行迟到工具调用。")
-                    runtime_arguments = (
-                        {}
-                        if self._execution_runtime is None
-                        else {"execution_runtime": self._execution_runtime}
-                    )
-                    raw_result = call_tool(
-                        tool_call,
-                        confirmation_callback=(self._confirm_tool if self._confirmation_callback is not None else None),
-                        workflow=self._workflow,
-                        observability=self._observability,
-                        async_task_manager=self._tasks,
-                        session_id=self._session.session_id,
-                        session_events=request_events if tool_call.name == "list_session_events" else None,
-                        session_context=(
-                            context if tool_call.name in {"search_session_events", "read_session_events"} else None
-                        ),
-                        recovery_runtime=self._recovery_runtime,
-                        skill_runtime=self._skill_runtime,
-                        skill_step=step,
-                        permission_mode=self.permission_mode,
-                        **runtime_arguments,
-                    )
-                    tool_message = ToolMessage.model_validate_json(raw_result)
-                    if tool_message.tool_call_id != tool_call.id:
-                        raise ValueError("tool_call_id 不匹配")
-                except Exception:
-                    unknown = _tool_protocol_error(
-                        tool_call.id,
-                        "工具返回异常，无法确认上次执行结果。",
-                    )
-                    self._commit_tool_result(
-                        turn_id=turn_id,
-                        step=step,
-                        call_id=tool_call.id,
-                        result=unknown.result,
-                        recovery_status="outcome_unknown",
-                    )
-                    for remaining in assistant.tool_calls[index + 1 :]:
+                if not self._run_foreground_tools(batch, context, turn_id, step):
+                    for skipped in assistant.tool_calls[index:]:
                         not_started = _tool_protocol_error(
-                            remaining.id, "同轮前序工具返回异常，本次调用未执行。"
+                            skipped.id, "同轮前序工具返回异常，本次调用未执行。"
                         )
                         self._commit_tool_result(
                             turn_id=turn_id,
                             step=step,
-                            call_id=remaining.id,
+                            call_id=skipped.id,
                             result=not_started.result,
                             recovery_status="not_started",
                         )
                     self._finish_boundaries(turn_id, step, "error")
                     raise AgentProtocolError("工具返回不符合内部消息结构。") from None
-                self._commit_tool_result(
-                    turn_id=turn_id,
-                    step=step,
-                    call_id=tool_call.id,
-                    result=tool_message.result,
-                )
             check_tool_limits()
             self._commit(
                 "step/end", StepEndEventData(turn_id=turn_id, step=step, kind="completed")
             )
             completed_tool_rounds += 1
             step += 1
+
+    def _next_tool_batch(
+        self, remaining: Sequence[ToolCall], guard: ToolLoopGuard,
+    ) -> Sequence[ToolCall]:
+        """连续的独立读取可以并发，遇到其他工具或恢复约束就停在该边界。"""
+        size = 0
+        for call in remaining[:self._max_parallel_reads]:
+            if not is_parallel_read_tool(call, backend_name=self._session.execution_backend_name):
+                break
+            if size and self._session.requires_external_resolution(call):
+                break
+            size += 1
+        if size < 2:
+            return remaining[:1]
+        return remaining[:guard.read_batch_size(remaining[:size])]
+
+    def _run_foreground_tools(
+        self, calls: Sequence[ToolCall], context: SessionContext, turn_id: str, step: int,
+    ) -> bool:
+        """按发起顺序提交整组结果。只有执行结果无法确认时返回 False。"""
+        outputs = self._invoke_foreground_tools(calls, context, step)
+        results = []
+        valid = True
+        for call, result in zip(calls, outputs, strict=True):
+            if result is None:
+                valid = False
+                unknown = _tool_protocol_error(call.id, "工具返回异常，无法确认上次执行结果。")
+                results.append((call.id, unknown.result, "outcome_unknown"))
+            else:
+                results.append((call.id, result, "recorded"))
+        self._commit_tool_results(turn_id, step, results)
+        return valid
+
+    def _invoke_foreground_tools(
+        self, calls: Sequence[ToolCall], context: SessionContext, step: int,
+    ) -> list[ToolResult | None]:
+        """复用请求时的会话快照。None 表示无法确认，普通 error/denied 照常返回。"""
+        runtime_arguments = (
+            {} if self._execution_runtime is None else {"execution_runtime": self._execution_runtime}
+        )
+
+        def invoke(call: ToolCall) -> ToolResult | None:
+            if self._failed:
+                raise AgentSessionError("Agent 已停止，拒绝执行迟到工具调用。")
+            try:
+                raw = call_tool(
+                    call,
+                    confirmation_callback=self._confirm_tool if self._confirmation_callback is not None else None,
+                    workflow=self._workflow,
+                    observability=self._observability,
+                    async_task_manager=self._tasks,
+                    session_id=context.session_id,
+                    session_events=context.events if call.name == "list_session_events" else None,
+                    session_context=context if call.name in {"search_session_events", "read_session_events"} else None,
+                    recovery_runtime=self._recovery_runtime,
+                    skill_runtime=self._skill_runtime,
+                    skill_step=step,
+                    permission_mode=self.permission_mode,
+                    **runtime_arguments,
+                )
+                message = ToolMessage.model_validate_json(raw)
+                if message.tool_call_id != call.id or message.result.status == "accepted":
+                    return None
+                return message.result
+            except Exception:
+                return None
+
+        if len(calls) == 1:
+            return [invoke(calls[0])]
+        executor = DaemonExecutor(max_workers=len(calls), thread_name_prefix="agent-read")
+        try:
+            futures = []
+            for call in calls:
+                if self._failed:
+                    raise AgentSessionError("Agent 已停止，拒绝启动新的读取。")
+                try:
+                    futures.append(executor.submit(invoke, call))
+                except Exception:
+                    # 线程启动失败后不重放。整组已有 tool/call，丢失执行凭据的
+                    # 项只能保守记为 outcome_unknown，已提交的结果仍需收齐。
+                    break
+            # 等待时仍允许紧急退出，迟到的只读结果无权写会话。
+            while not self._failed:
+                _, pending = wait(futures, timeout=_ASYNC_WAIT_POLL_SECONDS)
+                if not pending:
+                    results = [future.result() for future in futures]
+                    return results + [None] * (len(calls) - len(futures))
+            raise AgentSessionError("Agent 已停止，拒绝提交迟到的读取结果。")
+        finally:
+            executor.shutdown(wait=False)
 
     def _turn_async_followup_state(
         self, turn_id: str, *, after_seq: int

@@ -1013,7 +1013,7 @@ def main(argv: list[str] | None = None) -> int:
             plan_rounds = agent.max_plan_clarifications if agent is not None else 5
             waiting = queued_items()
             from app.agent_status import project_agent_status
-            from app.tool_loop import TOOL_REPEAT_LIMIT
+            from app.tool_loop import DEFAULT_PARALLEL_READS, TOOL_REPEAT_LIMIT
 
             assert session_workflow is not None
             status = (
@@ -1061,6 +1061,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"recovery_pending={status.pending_recovery_count}; "
                 f"timeout={settings.timeout_seconds:g}s; retries={settings.max_retries}; "
                 f"max_tool_rounds={rounds if rounds is not None else 'unlimited (无固定上限)'}; "
+                f"max_parallel_reads={getattr(agent, 'max_parallel_reads', DEFAULT_PARALLEL_READS)}; "
                 f"防循环=重复无效工具调用 {TOOL_REPEAT_LIMIT} 次停止本轮; "
                 f"max_plan_clarifications={plan_rounds}; "
                 f"execution_backend={resolved_execution_backend}{sandbox_status}",

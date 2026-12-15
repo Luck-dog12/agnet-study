@@ -286,6 +286,7 @@ class CommandQueueTests(unittest.TestCase):
 
         prompts, output = self.run_cli(client, script, releases=(release,))
         self.assertEqual(prompts, ["重复查看目录", "下一个任务"])
+        self.assertIn("max_parallel_reads=4", output)
         self.assertIn("检测到 3 次重复无效的工具调用", output)
         self.assertIn("开始执行 #1：下一个任务", output)
         self.assertNotIn("已取消待执行命令", output)

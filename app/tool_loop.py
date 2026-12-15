@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Sequence
 from hashlib import sha256
 import json
 
@@ -15,11 +16,13 @@ from app.schemas import (
     SessionEvent,
     SessionToolCallSnapshot,
     SessionToolResultSnapshot,
+    ToolCall,
     ToolResultEventData,
 )
 
 
 TOOL_REPEAT_LIMIT = 3
+DEFAULT_PARALLEL_READS = 4
 _Request = tuple[str, bytes]
 
 
@@ -91,6 +94,18 @@ class ToolLoopGuard:
                 if request is not None and self._record(request, result):
                     return True
         return False
+
+    def read_batch_size(self, calls: Sequence[ToolCall]) -> int:
+        """不并发同一个请求，可能触发防循环的调用后先等结果再派发。"""
+        seen: set[_Request] = set()
+        for index, call in enumerate(calls):
+            request = self._calls[call.id]
+            if request in seen:
+                return index
+            seen.add(request)
+            if sum(key == request for key, _ in self._recent) >= TOOL_REPEAT_LIMIT - 1:
+                return index + 1
+        return len(calls)
 
     def _record(self, request: _Request, result: SessionToolResultSnapshot | None) -> bool:
         self._recent.append((request, _outcome(result)))

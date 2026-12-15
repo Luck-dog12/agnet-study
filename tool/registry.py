@@ -88,6 +88,7 @@ from app.skills import SkillRuntime, SkillToolDenied
 from app.workflow import (
     ConfirmationCallback,
     FileApprovalWorkflow,
+    SESSION_HISTORY_TOOLS,
     SessionContext,
     ToolConfirmationRequest,
     WorkflowApprovalDenied,
@@ -1274,6 +1275,16 @@ def get_tool_execution_metadata(
 
 def is_async_tool_call(call: ToolCall) -> bool:
     return get_tool_execution_metadata(call.name, call.arguments).run_async
+
+
+def is_parallel_read_tool(call: ToolCall, *, backend_name: str) -> bool:
+    """只并发显式允许的前台读取。可安全重试的工具也可能清理候选或签发令牌。"""
+    if call.name in _REMOTE_READ_ONLY_TOOLS:
+        # 同一个云工作区的读取和修改仍由 runtime 的互斥锁串行执行。
+        return backend_name == "local"
+    return call.name in SESSION_HISTORY_TOOLS or call.name in {
+        "web_fetch", "web_search", "get_async_task",
+    }
 
 
 def _snapshot_to_status_output(snapshot: AsyncTaskSnapshot) -> AsyncTaskStatusOutput:
