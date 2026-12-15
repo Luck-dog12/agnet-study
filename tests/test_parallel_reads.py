@@ -41,7 +41,7 @@ class ParallelReadTests(unittest.TestCase):
         return agent, client.completions.requests
 
     def test_local_reads_overlap_but_keep_permissions_order_and_replay(self):
-        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         project = directory / "project"
         project.mkdir()
         (project / "a.txt").write_text("needle", encoding="utf-8")
