@@ -1,4 +1,4 @@
-"""长期历史只经投影按需读取，普通请求保留当前任务的完整工具协议。"""
+"""长期历史按投影缓存和检索，普通请求保留当前任务的完整工具协议。"""
 
 from pathlib import Path
 import tempfile
@@ -46,7 +46,7 @@ class SessionHistoryTests(unittest.TestCase):
         self.assertEqual(before, self.workflow.events)
         return ToolMessage.model_validate_json(raw).result
 
-    def test_reopen_search_read_and_plan_have_no_recent_window(self):
+    def test_zero_budget_on_reopen_preserves_search_and_read_without_automatic_history(self):
         with tempfile.TemporaryDirectory() as root:
             directory = Path(root) / "session"
             self.workflow = SessionEventWorkflow(storage_directory=directory)
@@ -57,7 +57,7 @@ class SessionHistoryTests(unittest.TestCase):
             writer.run("第一次修改")
             writer.run("第二次修改")
             writer.close()
-            self.workflow = SessionEventWorkflow(storage_directory=directory)
+            self.workflow = SessionEventWorkflow(storage_directory=directory, history_cache_tokens=0)
             agent, requests = self.agent([
                 reply(calls=[("find", "search_session_events", '{"query":"A+B 设置"}')]),
                 reply(calls=[("read", "read_session_events", '{"seqs":[10,4]}')]),

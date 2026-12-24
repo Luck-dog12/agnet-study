@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import errno
 from hashlib import sha256
@@ -24,7 +24,12 @@ from uuid import uuid4
 from pydantic import BaseModel, ValidationError
 
 from app.async_tasks import AsyncTaskEvent, has_started_without_terminal_task
+from app.config import DEFAULT_HISTORY_CACHE_TOKENS, validate_history_cache_tokens
 from app.daemon_executor import start_daemon_cleanup
+from app.session_directory import (
+    MAX_SESSION_EVENTS, CachedTurn, DirectoryIndex, HistoryEntry, HistoryIndex,
+    SessionDirectory, SessionEventReader, extend_cache,
+)
 from app.schemas import (
     AsyncTaskAcceptedOutput,
     AsyncTaskAcceptedEventData,
@@ -45,6 +50,7 @@ from app.schemas import (
     FileApprovalState,
     FileApprovalStatus,
     InspectRecoveryOutput,
+    LegacyListSessionEventsOutput,
     ListSessionEventsOutput,
     LoadSkillOutput,
     Message,
@@ -59,7 +65,6 @@ from app.schemas import (
     SearchSessionEventsOutput,
     SessionAssistantMessageSnapshot,
     SessionEvent,
-    SessionEventType,
     SessionEventStructuredView,
     SessionRecoveryReport,
     SessionToolCallSnapshot,
@@ -582,7 +587,7 @@ _SANDBOX_BUDGET_TEMP_PATTERN = re.compile(r"sandbox-budget\.json\.[0-9a-f]{32}\.
 _EXECUTION_BINDING_FILE = "execution.json"
 _EXECUTION_BINDING_MAX_BYTES = 1024
 _MAX_EVENT_BYTES = 16 * 1024 * 1024
-_MAX_SESSION_EVENTS = 1_000_000
+_MAX_SESSION_EVENTS = MAX_SESSION_EVENTS
 _EVENT_DATA_MODELS: dict[str, type[BaseModel]] = {
     "turn/start": TurnStartEventData,
     "turn/end": TurnEndEventData,
@@ -1110,15 +1115,29 @@ def _validate_session_sequence(
 
 
 @dataclass(frozen=True, slots=True)
-class HistoryEntry:
-    """投影允许查阅的内容。只保留正文或已验证的普通工具结果。"""
+class _ClosedPrefix:
+    """已稳定的历史投影。只保留不可变索引、必要通知及预算内的历史正文。"""
 
-    seq: int
-    turn: int | None
-    type: SessionEventType
-    content: str | ToolResult
-    replace_start_seq: int | None = None
-    replace_end_seq: int | None = None
+    through_seq: int = 0
+    closed_through: int = 0
+    turn: int = 0
+    last_request: int = 0
+    check_previous_mutation: bool = False
+    notices: tuple[tuple[int, str], ...] = ()
+    projected_seqs: tuple[int, ...] = ()
+    visible: HistoryIndex = field(default_factory=HistoryIndex)
+    cached: tuple[CachedTurn, ...] = ()
+    revoked: frozenset[str] = frozenset()
+    active_async: tuple[tuple[str, tuple[str, int, str]], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _Projection:
+    messages: tuple[Message, ...]
+    request: tuple[Message, ...]
+    projected_seqs: tuple[int, ...]
+    additions: tuple[HistoryEntry, ...]
+    prefix: _ClosedPrefix
 
 
 @dataclass(frozen=True)
@@ -1126,26 +1145,50 @@ class SessionContext:
     """在同一次投影中生成宿主记录、当前请求和可检索历史。"""
 
     session_id: str
-    events: tuple[SessionEvent, ...]
-    projected_seqs: tuple[int, ...]
-    messages: tuple[Message, ...]
+    reader: SessionEventReader
+    plan_messages: tuple[Message, ...]
     request_messages: tuple[Message, ...]
-    history: tuple[HistoryEntry, ...]
+    _host_messages: Callable[[], tuple[Message, ...]]
+
+    @property
+    def messages(self) -> tuple[Message, ...]:
+        """宿主显式查看完整消息时才从该快照重放已淘汰的轮。"""
+        return self._host_messages()
+
+    @property
+    def events(self) -> tuple[SessionEvent, ...]:
+        return self.reader.events
+
+    @property
+    def projected_seqs(self) -> tuple[int, ...]:
+        return self.reader.projected_seqs
+
+    @property
+    def directory(self) -> SessionDirectory:
+        return self.reader.directory
 
     @property
     def through_seq(self) -> int:
         return len(self.events)
 
+    @property
+    def history(self) -> tuple[HistoryEntry, ...]:
+        return self.reader.visible.entries
 
-def _mask_stale_history(request: list[Message], history: list[HistoryEntry]) -> None:
+    def turn_entries(self, turn: int) -> tuple[HistoryEntry, ...]:
+        visible = self.reader.visible
+        return tuple(visible.entries[visible.positions[seq]] for seq in self.reader.turn_seqs(turn))
+
+
+def _mask_stale_history(request: list[Message], visible: HistoryIndex) -> None:
     """中断任务继续时，先前读过的原文或摘要可能已被新的摘要覆盖。"""
-    visible = None
     for index, message in enumerate(request):
         if not isinstance(message, ToolMessage):
             continue
         output = message.result.output
         if isinstance(output, ReadSessionEventsOutput):
-            references = [block.seq for block in output.blocks]
+            # 纯调用元数据没有可见正文，沿用授权该轮的用户消息检查其可见性。
+            references = [block.source_seq or block.seq for block in output.blocks]
         elif isinstance(output, ReadSessionTurnOutput):
             # 仅含元数据的续页也由该轮的用户消息或当前替代摘要控制可见性。
             references = [output.source_seq]
@@ -1153,9 +1196,7 @@ def _mask_stale_history(request: list[Message], history: list[HistoryEntry]) -> 
             references = [hit.seq for hit in output.hits]
         else:
             continue
-        if visible is None:
-            visible = {entry.seq for entry in history}
-        if any(seq not in visible for seq in references):
+        if any(seq not in visible.positions for seq in references):
             request[index] = ToolMessage(
                 tool_call_id=message.tool_call_id,
                 result=ToolResult(status="error", error="历史引用已失效，请重新检索。"),
@@ -1179,7 +1220,11 @@ class SessionEventWorkflow:
         execution_backend_name: Literal["local", "aliyun-sandbox"] | None = None,
         new_session_backend_name: Literal["local", "aliyun-sandbox"] = "local",
         require_existing_identity: bool = False,
+        history_cache_tokens: int = DEFAULT_HISTORY_CACHE_TOKENS,
     ) -> None:
+        self._history_cache_tokens = validate_history_cache_tokens(history_cache_tokens)
+        self._index = DirectoryIndex()
+        self._prefix = _ClosedPrefix()
         requested_backend = execution_backend_name
         if requested_backend is not None and (
             type(requested_backend) is not str
@@ -1247,16 +1292,22 @@ class SessionEventWorkflow:
         *,
         clock: Callable[[], datetime] | None = None,
         execution_backend_name: Literal["local", "aliyun-sandbox"] | None = None,
+        history_cache_tokens: int = DEFAULT_HISTORY_CACHE_TOKENS,
     ) -> "SessionEventWorkflow":
         return cls(
             clock=clock,
             memory_only=True,
             execution_backend_name=execution_backend_name,
+            history_cache_tokens=history_cache_tokens,
         )
 
     @property
     def session_id(self) -> str:
         return self._session_id
+
+    @property
+    def history_cache_tokens(self) -> int:
+        return self._history_cache_tokens
 
     @property
     def execution_backend_name(self) -> Literal["local", "aliyun-sandbox"]:
@@ -1702,6 +1753,7 @@ class SessionEventWorkflow:
         except ValueError:
             raise OSError("会话事件状态机无效") from None
         self._events = loaded
+        self._index.advance(loaded)
 
     def _now(self) -> str:
         now = self._clock()
@@ -1782,6 +1834,9 @@ class SessionEventWorkflow:
                     if self._directory is not None:
                         target = self._directory / f"{event.seq:016d}.json"
                         self._atomic_publish(target, payload, seq=event.seq)
+                    # 同一把锁内，在成功发布每一条后推进路由，失败批次不预占编号。
+                    self._events.append(event)
+                    self._index.advance(self._events)
                 except BaseException as exc:
                     # 磁盘可能已经发布当前事件；必须重新打开回放才能判定。
                     self._failed = True
@@ -1792,7 +1847,6 @@ class SessionEventWorkflow:
                     finally:
                         # 不把底层路径、磁盘或敏感内容暴露给调用者。
                         exc = None
-                self._events.append(event)
                 committed.append(event)
             return tuple(committed)
 
@@ -1881,6 +1935,68 @@ class SessionEventWorkflow:
     def _project_context(
         self, system_prompt: str, *, allow_incomplete_tool_tail: bool
     ) -> SessionContext:
+        events = tuple(self._events)
+        prefix = self._prefix
+        additions = events[prefix.through_seq:]
+        # 仅新故障可能撤销已中断的请求。正常追加沿用已有判定，不遍历旧轮。
+        revoked = prefix.revoked
+        if any(isinstance(e.data, TurnEndEventData) and e.data.kind == "error" for e in additions):
+            revoked = self._revoked_model_turns()
+        pending = frozenset()
+        if any(getattr(e.data, "recovery_status", None) == "outcome_unknown" for e in additions):
+            pending = frozenset(
+                (item.turn_id, item.step, item.call.id)
+                for item in self.unresolved_external_calls()
+            )
+        # 撤销、替换和外部核验可能改变已闭轮的可见性。目录本身始终只追加。
+        if pending or revoked != prefix.revoked or any(
+            event.type == "compaction/summary" for event in additions
+        ):
+            prefix = _ClosedPrefix()
+        projection = self._fold(
+            events, system_prompt, allow_incomplete_tool_tail, revoked, pending,
+            prefix=prefix,
+        )
+        directory = self._index.snapshot()
+        visible = prefix.visible.extend(directory, projection.additions)
+        reader = SessionEventReader(events, directory, projection.projected_seqs, visible)
+        cached = extend_cache(
+            reader, prefix.cached, self.history_cache_tokens,
+            first_turn=prefix.turn + 1, last_turn=projection.prefix.turn,
+            pending_turn_ids=frozenset(key[0] for key in pending),
+        )
+        directory = directory.with_cache(cached, self.history_cache_tokens)
+        # 仍可能被撤销的中断链不能横跨稳定前缀和活动尾部。
+        crossing = any(
+            item.replace_end_seq is not None and item.replace_end_seq > projection.prefix.closed_through
+            for item in projection.additions
+        )
+        self._prefix = _ClosedPrefix() if pending or crossing else replace(
+            projection.prefix, visible=visible, cached=cached,
+        )
+        request = list(projection.request)
+        _mask_stale_history(request, visible)
+        plan_messages = tuple(request)
+        if directory.cached:
+            request.insert(1, UserMessage(content=directory.cache_text))
+
+        def host_messages() -> tuple[Message, ...]:
+            # 闭包只捕获当前不可变前缀，不读取后续事件或共享可变的 SDK 消息。
+            return SessionEventWorkflow._fold(
+                events, system_prompt, allow_incomplete_tool_tail, revoked, pending,
+            ).messages
+
+        return SessionContext(
+            session_id=self._session_id, reader=replace(reader, directory=directory),
+            plan_messages=plan_messages, request_messages=tuple(request), _host_messages=host_messages,
+        )
+
+    @classmethod
+    def _fold(
+        cls, events: tuple[SessionEvent, ...], system_prompt: str, allow_incomplete_tool_tail: bool,
+        revoked_turns: frozenset[str], pending_recovery_keys: frozenset[tuple[str, int, str]],
+        *, prefix: _ClosedPrefix = _ClosedPrefix(),
+    ) -> _Projection:
         """从不可变事件重建 SDK 上下文；最新摘要在投影层遮蔽旧事件。
 
         Chat Completions 要求含 ``tool_calls`` 的 assistant 后紧跟该组的
@@ -1890,45 +2006,43 @@ class SessionEventWorkflow:
         """
         shadowed: set[int] = set()
         replacements: dict[int, SessionEvent] = {}
-        revoked_turns = self._revoked_model_turns()
-        pending_recovery_keys = {
-            (item.turn_id, item.step, item.call.id)
-            for item in self.unresolved_external_calls()
-        }
-        async_recovery_bindings = {
-            event.data.task_id: (
-                event.data.turn_id, event.data.step, event.data.call_id
-            )
-            for event in self._events
-            if isinstance(event.data, AsyncTaskAcceptedEventData)
-        }
+        tail = events[prefix.closed_through:]
+        async_recovery_bindings = dict(prefix.active_async)
         projected_recovery_keys: set[tuple[str, int, str]] = set()
         # 只沿用连续中断的任务。普通结束和失败结束都关闭旧请求。
-        closed_through = 0
-        latest_step = 0
-        last_request = 0
+        closed_through = prefix.closed_through
+        latest_step = last_request = prefix.last_request
         mutation_in_task = False
-        check_previous_mutation = False
-        for event in self._events:
-            if event.type == "step/start":
+        check_previous_mutation = prefix.check_previous_mutation
+        closed_turn = turn_number = prefix.turn
+        for event in tail:
+            if isinstance(event.data, AsyncTaskAcceptedEventData):
+                data = event.data
+                async_recovery_bindings[data.task_id] = data.turn_id, data.step, data.call_id
+            elif event.type == "step/start":
                 latest_step = event.seq
+            elif event.type == "turn/start":
+                turn_number += 1
             elif isinstance(event.data, ToolCallEventData) and event.data.retry_safety == "inspect_external":
                 mutation_in_task = True
             elif isinstance(event.data, TurnEndEventData) and event.data.kind != "interrupted":
                 closed_through = event.seq
+                closed_turn = turn_number
                 last_request = latest_step
                 check_previous_mutation = mutation_in_task and event.data.kind == "error"
                 mutation_in_task = False
             elif event.type == "compaction/summary":
                 data = event.data
                 assert isinstance(data, CompactionSummaryEventData)
+                if data.replace_end_seq <= prefix.closed_through:
+                    continue
                 if data.replace_end_seq >= event.seq:
                     raise SessionEventError("摘要不能替换自身或未来事件。")
                 # Free-form summaries may repeat a revoked request. Keep the
                 # original audited tool facts instead of re-authorizing it.
                 if any(
                     getattr(item.data, "turn_id", None) in revoked_turns
-                    for item in self._events[data.replace_start_seq - 1:data.replace_end_seq]
+                    for item in events[data.replace_start_seq - 1:data.replace_end_seq]
                 ):
                     continue
                 for previous_start in tuple(replacements):
@@ -1938,8 +2052,9 @@ class SessionEventWorkflow:
                 replacements[data.replace_start_seq] = event
         # 0 仅代表系统提示和待核验通知，二者始终进入请求。
         messages: list[tuple[int, Message]] = [(0, SystemMessage(content=system_prompt))]
+        messages.extend((seq, UserMessage(content=text)) for seq, text in prefix.notices)
         history: list[HistoryEntry] = []
-        turn = 0
+        turn = prefix.turn
         in_turn = False
         pending_tool_key: tuple[str, int] | None = None
         pending_tool_ids: frozenset[str] = frozenset()
@@ -1954,14 +2069,17 @@ class SessionEventWorkflow:
                 deferred_messages.append((seq, message))
 
         def remember_result(event: SessionEvent, result: ToolResult) -> None:
+            if event.seq > closed_through or result.status != "success" or result.output == "":
+                return
             # 异步查询的 result_json 可以嵌套任意工具结果，不能作为普通文本放行。
-            if event.seq > closed_through or result.status != "success" or isinstance(result.output, (
+            if isinstance(result.output, (
                 AsyncTaskStatusOutput, InspectRecoveryOutput, ResolveRecoveryOutput,
                 LoadSkillOutput, ReadSkillResourceOutput, ListSessionEventsOutput,
+                LegacyListSessionEventsOutput,
                 SearchSessionEventsOutput, ReadSessionEventsOutput, ReadSessionTurnOutput,
             )):
                 return
-            history.append(HistoryEntry(event.seq, turn if in_turn else None, event.type, result))
+            history.append(HistoryEntry(event.seq, turn if in_turn else None, event.type, event.data.result))
 
         def close_tool_group_if_complete() -> None:
             nonlocal pending_tool_key, pending_tool_ids, seen_tool_ids
@@ -1975,8 +2093,13 @@ class SessionEventWorkflow:
             seen_tool_ids = set()
             pending_message_index = None
 
+        closed_async: set[str] = set()
         try:
-            for event in self._events:
+            for event in tail:
+                if event.seq <= closed_through and isinstance(event.data, (
+                    AsyncTaskCompletedEventData, AsyncTaskFailedEventData, AsyncTaskCancelledEventData,
+                )):
+                    closed_async.add(event.data.task_id)
                 if event.type == "turn/start":
                     turn += 1
                     in_turn = True
@@ -2024,7 +2147,7 @@ class SessionEventWorkflow:
                     assistant = AssistantMessage(
                         content=None if revoked else data.message.content,
                         tool_calls=[
-                            self._tool_call_from_snapshot(call)
+                            cls._tool_call_from_snapshot(call)
                             for call in data.message.tool_calls
                         ],
                         reasoning_content=None if revoked else data.message.reasoning_content,
@@ -2153,22 +2276,35 @@ class SessionEventWorkflow:
         request = [
             message for seq, message in messages
             if seq == 0 or seq > closed_through
-            or (seq > last_request and self._events[seq - 1].type in notices)
+            or (seq > last_request and events[seq - 1].type in notices)
         ]
-        _mask_stale_history(request, history)
         if check_previous_mutation:
             request.insert(1, SystemMessage(content=(
                 "上一任务故障前有工具调用可能已产生修改。不得重放旧任务，"
                 "请先核对当前文件和待恢复状态，再按本轮授权操作。"
             )))
-        return SessionContext(
-            session_id=self._session_id,
-            events=tuple(self._events),
-            projected_seqs=tuple(seq for seq, _ in messages if seq),
-            messages=tuple(message for _, message in messages),
-            request_messages=tuple(request),
-            history=tuple(history),
+        seqs = prefix.projected_seqs + tuple(seq for seq, _ in messages if seq > prefix.closed_through)
+        # 历史工具与自动缓存都按同一份模型可见顺序取值，包含延迟的后台结果和原位摘要。
+        by_position = {item.replace_start_seq or item.seq: item for item in history}
+        additions = tuple(by_position[seq] for seq, _ in messages if seq in by_position)
+
+        updated = _ClosedPrefix(
+            through_seq=len(events), closed_through=closed_through, turn=closed_turn,
+            last_request=last_request, check_previous_mutation=check_previous_mutation,
+            notices=tuple(
+                (seq, message.content) for seq, message in messages
+                if last_request < seq <= closed_through and events[seq - 1].type in notices
+            ),
+            projected_seqs=prefix.projected_seqs + tuple(
+                seq for seq, _ in messages if prefix.closed_through < seq <= closed_through
+            ),
+            revoked=revoked_turns,
+            active_async=tuple(
+                (task_id, binding) for task_id, binding in async_recovery_bindings.items()
+                if task_id not in closed_async
+            ),
         )
+        return _Projection(tuple(message for _, message in messages), tuple(request), seqs, additions, updated)
 
     def active_async_task_ids(self) -> tuple[str, ...]:
         """返回事件流中已接受但尚无终态的后台任务。"""

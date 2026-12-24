@@ -1037,14 +1037,20 @@ SessionEventType: TypeAlias = Literal[
 ]
 
 
+SessionEventRef: TypeAlias = Annotated[
+    str,
+    StringConstraints(pattern=r"^(0|[1-9][0-9]{0,6}):[1-9][0-9]{0,6}:[1-9][0-9]{0,6}-[a-z]{1,32}$"),
+]
+
+
 class ListSessionEventsArguments(_StrictModel):
-    """默认列出目录。按轮展开与按单个事件定位互斥。"""
+    """只读列举带标记的事件编号。可限定轮号，或单独定位一个事件。"""
 
     turn: int | None = Field(default=None, ge=1, description="从 1 开始的轮号")
     seq: int | None = Field(default=None, ge=1, description="单个事件的原始编号")
     start_seq: int | None = Field(default=None, ge=1, description="上一页返回的 next_start_seq")
     through_seq: int | None = Field(default=None, ge=0, description="固定首个响应的快照上界（含）")
-    limit: int = Field(default=24, ge=1, le=32, description="目录每页节点数或展开后每页事件数")
+    limit: int = Field(default=24, ge=1, le=32, description="每页最多返回的事件编号数")
 
     @model_validator(mode="after")
     def validate_selector(self) -> Self:
@@ -1070,6 +1076,8 @@ class SessionEventBlock(_StrictModel):
 
 
 class SessionEventGroup(_StrictModel):
+    """只用于回放旧版工具返回值。"""
+
     turn: int | None = Field(ge=1)
     status: Literal["completed", "interrupted", "error", "open", "outside_turn"]
     start_seq: int = Field(ge=1)
@@ -1096,11 +1104,35 @@ class SessionEventGroup(_StrictModel):
         return self
 
 
-class ListSessionEventsOutput(_StrictModel):
+class LegacyListSessionEventsOutput(_StrictModel):
     through_seq: int = Field(ge=0)
     turn_count: int = Field(ge=0)
     groups: list[SessionEventGroup] = Field(max_length=32)
     next_start_seq: int | None = Field(ge=1)
+
+
+class SessionEventReference(SessionEventBlock):
+    turn: int | None = Field(ge=1)
+    ref: SessionEventRef
+    access: Literal["text", "metadata", "hidden"]
+
+
+class ListSessionEventsOutput(_StrictModel):
+    through_seq: int = Field(ge=0)
+    turn_count: int = Field(ge=0)
+    open_turn: int | None = Field(ge=1)
+    events: list[SessionEventReference] = Field(max_length=32)
+    next_start_seq: int | None = Field(ge=1)
+    summary_ref: SessionEventRef | None = None
+
+    @model_validator(mode="after")
+    def validate_page(self) -> Self:
+        for index, event in enumerate(self.events):
+            if event.seq > self.through_seq or event.seq != self.events[0].seq + index:
+                raise ValueError("编号页超出快照或不连续")
+            if not event.ref.startswith(f"{event.turn or 0}:{event.seq}:{event.seq}-"):
+                raise ValueError("带标记的编号与定位信息不符")
+        return self
 
 
 class SearchSessionEventsArguments(_StrictModel):
@@ -1119,14 +1151,17 @@ TurnReadCursor: TypeAlias = Annotated[str, StringConstraints(pattern=r"^[1-9][0-
 
 
 class ReadSessionEventsArguments(_StrictModel):
-    """按 turn 读整轮或按 seqs 读正文，二选一。"""
+    """优先按带标记的编号 refs 读取，兼容按 turn 或 seqs 读取。"""
 
-    turn: int | None = Field(default=None, ge=1, description="目录轮号，从 1 开始，与 seqs 互斥")
+    refs: list[SessionEventRef] | None = Field(
+        default=None, min_length=1, max_length=8, description="从列表或搜索结果原样复制 ref，最多 8 项"
+    )
+    turn: int | None = Field(default=None, ge=1, description="按轮号读取，不能同时传 refs 或 seqs")
     cursor: TurnReadCursor | None = Field(default=None, description="按轮续读时原样传入上页 next_cursor")
     seqs: list[Annotated[int, Field(ge=1)]] | None = Field(
-        default=None, min_length=1, max_length=8, description="按编号读取历史正文，与 turn 互斥"
+        default=None, min_length=1, max_length=8, description="兼容旧事件编号，只能读正文"
     )
-    offset: int = Field(default=0, ge=0, description="仅按单个 seq 续读的起始字符位置")
+    offset: int = Field(default=0, ge=0, description="仅按单个 ref 或 seq 续读的起始字符位置")
     max_chars: int = Field(
         default=2048, ge=1, le=4096, description="限制单块字符数。省略时按编号每块 2048，按轮共享 8192。"
     )
@@ -1139,18 +1174,24 @@ class ReadSessionEventsArguments(_StrictModel):
 
     @model_validator(mode="after")
     def validate_page(self) -> Self:
+        if sum(value is not None for value in (self.refs, self.turn, self.seqs)) != 1:
+            raise ValueError("refs、turn、seqs 需且仅能指定一个")
         if self.turn is not None:
-            if self.seqs is not None or self.offset:
-                raise ValueError("按轮次读取不能同时指定 seqs 或 offset")
+            if self.offset:
+                raise ValueError("按轮次读取不能指定 offset")
             return self
-        if self.seqs is None or self.cursor is not None:
-            raise ValueError("需提供 turn 或 seqs，只有按轮读取时可指定 cursor")
-        if len(set(self.seqs)) != len(self.seqs) or (self.offset and len(self.seqs) != 1):
+        if self.cursor is not None:
+            raise ValueError("只有按轮读取时可指定 cursor")
+        selected = self.refs or self.seqs
+        assert selected is not None
+        if len(set(selected)) != len(selected) or (self.offset and len(selected) != 1):
             raise ValueError("事件编号不能重复，指定 offset 时只能读取一个事件")
         return self
 
 
 class HistoryLocation(_StrictModel):
+    # 旧版工具结果没有 ref，回放时保持原有字段。
+    ref: SessionEventRef | None = Field(default=None, exclude_if=lambda value: value is None)
     seq: int = Field(ge=1)
     turn: int | None = Field(ge=1)
     type: SessionEventType
@@ -1164,8 +1205,22 @@ class HistoryHit(HistoryLocation):
 
 
 class HistoryBlock(HistoryLocation):
-    content: str = Field(min_length=1, max_length=4096)
+    content: str = Field(max_length=4096)
     next_offset: int | None = Field(ge=1)
+    source_seq: int | None = Field(default=None, ge=1, exclude_if=lambda value: value is None)
+    details: SessionBlockDetails | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def validate_metadata(self) -> Self:
+        if self.type == "tool/call":
+            if (
+                not self.ref or self.source_seq is None or self.details is None
+                or self.content or self.next_offset is not None or self.offset
+            ):
+                raise ValueError("工具调用仅允许返回有历史依据的元数据")
+        elif not self.content or self.details is not None or self.source_seq is not None:
+            raise ValueError("历史正文块无效")
+        return self
 
 
 class _HistoryOutput(_StrictModel):
@@ -1223,6 +1278,7 @@ class ToolResult(_StrictModel):
         | LoadSkillOutput
         | ReadSkillResourceOutput
         | ListSessionEventsOutput
+        | LegacyListSessionEventsOutput
         | SearchSessionEventsOutput
         | ReadSessionEventsOutput
         | ReadSessionTurnOutput

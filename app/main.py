@@ -860,6 +860,7 @@ def main(argv: list[str] | None = None) -> int:
                 execution_backend_name=requested_execution_backend,
                 new_session_backend_name=new_session_backend,
                 require_existing_identity=require_existing_identity,
+                history_cache_tokens=settings.history_cache_tokens,
                 recover=False,
             )
             resolved_execution_backend = session_workflow.execution_backend_name

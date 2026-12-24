@@ -1,4 +1,4 @@
-"""会话工具的离线请求、分组、稳定翻页与历史兼容性。"""
+"""会话工具的离线请求、标记编号、稳定翻页与历史兼容性。"""
 
 from pathlib import Path
 import tempfile
@@ -62,30 +62,32 @@ class SessionCatalogTests(unittest.TestCase):
         requests = client.completions.requests
         self.assertIn("through_seq=3", description(requests[0]["tools"]))
         directory = description(requests[1]["tools"])
-        self.assertIn("第1轮[1-6", directory)
-        self.assertIn("第2轮[7-9", directory)
-        self.assertIn("4=assistant/message", directory)
+        self.assertIn("1:2:2-user", directory)
+        self.assertIn("1:4:4-assistant", directory)
         self.assertNotIn("SECRET", directory)
         self.assertEqual(description(TOOLSCHEMAS), static_description)
         messages = requests[2]["messages"]
         self.assertEqual(
             [item["role"] for item in messages],
-            ["system", "user", "assistant", "tool"],
+            ["system", "user", "user", "assistant", "tool"],
         )
+        self.assertIn("SECRET_ANSWER", messages[1]["content"])
+        self.assertNotIn("SECRET_REASONING", str(messages))
+        self.assertEqual(messages[2]["content"], "列举以上事件")
         first = ToolResult.model_validate_json(messages[-1]["content"]).output
         self.assertEqual((first.through_seq, first.turn_count), (9, 2))
-        self.assertEqual([node.status for node in first.groups], ["completed", "open"])
-        self.assertEqual(
-            [block.seq for node in first.groups for block in node.events], list(range(1, 10))
-        )
+        self.assertNotIn("groups", first.model_dump())
+        self.assertEqual([block.seq for block in first.events], list(range(1, 10)))
+        self.assertEqual([row.ref for row in first.events if row.access == "text"],
+                         ["1:2:2-user", "1:4:4-assistant"])
         second = ToolResult.model_validate_json(requests[3]["messages"][-1]["content"]).output
         self.assertNotIn("SECRET", first.model_dump_json() + second.model_dump_json())
-        self.assertNotIn("through_seq", str(second.groups))
-        blocks = {block.seq: block for block in second.groups[0].events}
+        self.assertNotIn("through_seq", str(second.events))
+        blocks = {block.seq: block for block in second.events}
         self.assertEqual(blocks[11].details["tool_name"], "list_session_events")
         self.assertEqual(blocks[12].details["call_seq"], 11)
         self.assertEqual(blocks[14].details["step"], 1)
-        finished = self.query(turn=2).output.groups[0]
+        finished = self.workflow.project_context("系统").directory.parents[1]
         self.assertEqual((finished.status, finished.tool_call_count), ("completed", 2))
         agent.compact_history(summary="已完成", replace_start_seq=1, replace_end_seq=6)
         self.assertNotIn("SECRET_USER", str(agent.to_sdk_messages()))
@@ -115,38 +117,39 @@ class SessionCatalogTests(unittest.TestCase):
         first, second = client.completions.requests
         self.assertIn("through_seq=3", description(first["tools"]))
         self.assertNotIn("LATE_NOTICE", str(first["messages"]))
-        self.assertIn("4=host/normal", description(second["tools"]))
+        self.assertIn("through_seq=9", description(second["tools"]))
         self.assertIn("LATE_NOTICE", str(second["messages"]))
         result = ToolResult.model_validate_json(second["messages"][-1]["content"])
         self.assertEqual(result.output.through_seq, 3)
 
-    def test_long_session_pages_fold_turns_and_keep_stable_prefix(self):
+    def test_flat_pages_keep_stable_prefix_after_new_turn_and_summary(self):
         for _ in range(30):
             completed(self.workflow)
         summary = self.workflow.append_compaction_summary(
             summary="SECRET_SUMMARY", replace_start_seq=1, replace_end_seq=6,
         )
         first = self.query().output
-        self.assertEqual(len(first.groups), 24)
-        self.assertEqual(first.next_start_seq, 145)
-        self.assertTrue(all(group.collapsed and not group.events for group in first.groups))
-        self.assertEqual(first.groups[0].count, 6)
+        self.assertEqual(len(first.events), 24)
+        self.assertEqual(first.next_start_seq, 25)
+        self.assertEqual(first.events[6].seq, 7)
         completed(self.workflow)
-        second = self.query(start_seq=first.next_start_seq, through_seq=first.through_seq).output
-        self.assertEqual(second.turn_count, 30)
-        self.assertEqual([group.turn for group in second.groups], [25, 26, 27, 28, 29, 30, None])
-        self.assertIsNone(second.next_start_seq)
-        last = second.groups[-1]
-        self.assertEqual(last.status, "outside_turn")
-        self.assertEqual(last.events[0].seq, summary.seq)
-        self.assertEqual(last.events[0].details, {"replace_start_seq": 1, "replace_end_seq": 6})
-        self.assertNotIn("SECRET", second.model_dump_json())
-        exact = self.query(seq=8).output.groups[0]
-        self.assertEqual(exact.turn, 2)
+        seen = [row.seq for row in first.events]
+        page = first
+        while page.next_start_seq is not None:
+            page = self.query(start_seq=page.next_start_seq, through_seq=first.through_seq).output
+            self.assertEqual(page.turn_count, 30)
+            self.assertNotIn("SECRET", page.model_dump_json())
+            self.assertEqual(page.events[0].seq, seen[-1] + 1)
+            seen.extend(row.seq for row in page.events)
+        self.assertEqual(seen, list(range(1, summary.seq + 1)))
+        last = page.events[-1]
+        self.assertEqual(last.ref, f"0:{summary.seq}:{summary.seq}-summary")
+        self.assertEqual(last.details, {"replace_start_seq": 1, "replace_end_seq": 6})
+        exact = self.query(seq=8).output
+        self.assertEqual(exact.events[0].ref, "2:8:8-user")
         self.assertEqual([(block.seq, block.type) for block in exact.events], [(8, "user/message")])
         directory = description(tool_schemas_for_session(self.workflow.events))
-        self.assertIn("第31轮", directory)
-        self.assertIn("已折叠", directory)
+        self.assertIn("through_seq=187", directory)
         self.assertLessEqual(len(directory), 1024)
 
     def test_open_long_turn_pages_cover_every_seq_once(self):
@@ -155,17 +158,15 @@ class SessionCatalogTests(unittest.TestCase):
             ("host/normal", NormalHostEventData(source="cli", message="SECRET_HOST"))
             for _ in range(74)
         )
-        parent = self.query().output.groups[0]
-        self.assertTrue(parent.collapsed)
+        parent = self.workflow.project_context("系统").directory.parents[0]
         self.assertEqual((parent.status, parent.count), ("open", 75))
         start = 1
         seen = []
         while start is not None:
             page = self.query(turn=1, start_seq=start, through_seq=75).output
             self.assertNotIn("SECRET", page.model_dump_json())
-            children = page.groups[0].events
-            self.assertLessEqual(len(children), 24)
-            seen.extend(block.seq for block in children)
+            self.assertLessEqual(len(page.events), 24)
+            seen.extend(block.seq for block in page.events)
             if page.next_start_seq is not None:
                 self.assertGreater(page.next_start_seq, start)
             start = page.next_start_seq
@@ -178,7 +179,7 @@ class SessionCatalogTests(unittest.TestCase):
             task_id=TASK, result=tool_result_snapshot(ToolResult(status="success", output="SECRET")),
         ))
         output = self.query().output
-        blocks = output.groups[0].events
+        blocks = output.events
         self.assertEqual(blocks[5].details["call_seq"], 5)
         self.assertEqual(blocks[-1].details["accepted_seq"], 6)
         for value in ("1+1", TASK, "SECRET"):
@@ -187,14 +188,13 @@ class SessionCatalogTests(unittest.TestCase):
             ("host/normal", NormalHostEventData(source="cli", message="notice"))
             for _ in range(24)
         )
-        folded = self.query().output.groups[0]
-        self.assertTrue(folded.collapsed)
-        self.assertEqual(folded.tool_call_count, 1)
-        self.assertIn("工具调用1次", description(tool_schemas_for_session(self.workflow.events)))
+        parent = self.workflow.project_context("系统").directory.parents[0]
+        self.assertEqual(parent.tool_call_count, 1)
+        self.assertEqual(self.query(turn=1).output.events[4].ref, "1:5:5-tooluse")
 
     def test_binding_invalid_ranges_and_empty_session(self):
         empty = self.query().output
-        self.assertEqual((empty.groups, empty.turn_count, empty.through_seq), ([], 0, 0))
+        self.assertEqual((empty.events, empty.turn_count, empty.through_seq), ([], 0, 0))
         completed(self.workflow)
         call = ToolCall(id="q", name="list_session_events", arguments={})
         self.assertEqual(tool_retry_safety(call), "safe")
@@ -208,7 +208,7 @@ class SessionCatalogTests(unittest.TestCase):
         for arguments in (
             {"session_id": self.workflow.session_id}, {"path": "x"}, {"turn": 0},
             {"seq": True}, {"turn": 1, "seq": 3}, {"limit": 33}, {"through_seq": 7},
-            {"start_seq": 2}, {"turn": 2}, {"seq": 7}, {"turn": 1, "start_seq": 7},
+            {"start_seq": 7}, {"turn": 2}, {"seq": 7}, {"turn": 1, "start_seq": 7},
         ):
             with self.subTest(arguments=arguments):
                 self.assertEqual(self.query(**arguments).status, "error")

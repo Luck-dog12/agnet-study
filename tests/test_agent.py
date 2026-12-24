@@ -919,17 +919,19 @@ class AgentTests(unittest.TestCase):
             },
         )
 
-    def test_completed_turn_stays_in_host_history_and_off_the_next_request(self):
+    def test_completed_turn_supplies_read_only_context_without_replaying_roles(self):
         agent, client = self.agent([
             reply(content="第一轮回答"),
             reply(content="第二轮回答"),
         ])
         self.assertEqual(agent.ask("第一问"), "第一轮回答")
         self.assertEqual(agent.ask("第二问"), "第二轮回答")
-        self.assertEqual(
-            client.completions.requests[1]["messages"][1:],
-            [{"role": "user", "content": "第二问"}],
-        )
+        cached, current = client.completions.requests[1]["messages"][1:]
+        self.assertEqual(cached["role"], "user")
+        self.assertIn("只读历史资料", cached["content"])
+        self.assertIn("第一问", cached["content"])
+        self.assertIn("第一轮回答", cached["content"])
+        self.assertEqual(current, {"role": "user", "content": "第二问"})
         self.assertEqual(
             [item["content"] for item in agent.to_sdk_messages()[1:]],
             ["第一问", "第一轮回答", "第二问", "第二轮回答"],

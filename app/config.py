@@ -9,6 +9,16 @@ from urllib.parse import urlsplit
 from dotenv import dotenv_values
 
 
+DEFAULT_HISTORY_CACHE_TOKENS = 8192
+MAX_HISTORY_CACHE_TOKENS = 1_000_000
+
+
+def validate_history_cache_tokens(value: int) -> int:
+    if type(value) is not int or not 0 <= value <= MAX_HISTORY_CACHE_TOKENS:
+        raise ValueError(f"history_cache_tokens 必须是 0..{MAX_HISTORY_CACHE_TOKENS} 之间的整数。")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     """客户端配置；密钥不参与对象的文本表示。"""
@@ -18,8 +28,10 @@ class Settings:
     model: str = "deepseek-v4-flash"
     timeout_seconds: float = 180.0
     max_retries: int = 2
+    history_cache_tokens: int = DEFAULT_HISTORY_CACHE_TOKENS
 
     def __post_init__(self) -> None:
+        validate_history_cache_tokens(self.history_cache_tokens)
         if not isinstance(self.api_key, str) or not self.api_key.strip():
             raise ValueError("api_key 必须是非空文本。")
         if (
@@ -120,4 +132,7 @@ def load_settings() -> Settings:
         model=model,
         timeout_seconds=float(timeout_seconds),
         max_retries=max_retries,
+        history_cache_tokens=read_integer(
+            "AGENT_HISTORY_CACHE_TOKENS", DEFAULT_HISTORY_CACHE_TOKENS, 0, MAX_HISTORY_CACHE_TOKENS,
+        ),
     )

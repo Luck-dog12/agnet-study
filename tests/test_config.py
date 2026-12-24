@@ -16,7 +16,7 @@ class ConfigTests(unittest.TestCase):
             key: value
             for key, value in os.environ.items()
             if not key.startswith("DEEPSEEK_")
-            and key != "AGENT_DEFAULT_EXECUTION_BACKEND"
+            and key not in {"AGENT_DEFAULT_EXECUTION_BACKEND", "AGENT_HISTORY_CACHE_TOKENS"}
         }
         clean_environment.update(environment or {})
         with (
@@ -49,12 +49,26 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(settings.api_key, "fake-test-key")
         self.assertEqual(settings.base_url, "https://api.deepseek.com")
         self.assertEqual(settings.model, "deepseek-v4-flash")
+        self.assertEqual(settings.history_cache_tokens, 8192)
         self.assertFalse(hasattr(settings, "default_execution_backend"))
         self.assertFalse(hasattr(settings, "observability_mode"))
         self.assertNotIn("fake-test-key", repr(settings))
         args, kwargs = dotenv.call_args
         self.assertEqual(args[0], Path(__file__).resolve().parent.parent / ".env")
         self.assertEqual(kwargs, {"encoding": "utf-8-sig", "interpolate": False})
+
+    def test_history_cache_budget_validation_and_environment_override(self):
+        local = {"DEEPSEEK_API_KEY": "offline", "AGENT_HISTORY_CACHE_TOKENS": "2048"}
+        self.assertEqual(self.load(local)[0].history_cache_tokens, 2048)
+        for value in ("0", "1000000"):
+            settings, _ = self.load(local, {"AGENT_HISTORY_CACHE_TOKENS": value})
+            self.assertEqual(settings.history_cache_tokens, int(value))
+        for invalid in ("-1", "1000001", "50.1", "", "no"):
+            with self.subTest(value=invalid), self.assertRaisesRegex(ValueError, "AGENT_HISTORY_CACHE_TOKENS"):
+                self.load(local, {"AGENT_HISTORY_CACHE_TOKENS": invalid})
+        for invalid in (True, False, 1.0, None, -1, 1_000_001):
+            with self.subTest(value=invalid), self.assertRaises(ValueError):
+                Settings(api_key="offline", history_cache_tokens=invalid)
 
     def test_environment_has_priority_without_mutating_it(self):
         environment = {

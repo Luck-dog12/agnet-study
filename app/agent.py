@@ -85,6 +85,7 @@ from app.recovery import RecoveryToolRuntime
 from app.skills import SkillRuntime, build_skill_catalog_message
 from app.tool_loop import DEFAULT_PARALLEL_READS, TOOL_REPEAT_LIMIT, ToolLoopGuard
 from app.workflow import (
+    SESSION_HISTORY_TOOLS,
     ConfirmationCallback,
     FileApprovalWorkflow,
     SessionContext,
@@ -584,7 +585,10 @@ class CodingAgent:
         self._session = (
             session_workflow
             if session_workflow is not None
-            else SessionEventWorkflow(storage_directory=session_storage_directory)
+            else SessionEventWorkflow(
+                storage_directory=session_storage_directory,
+                history_cache_tokens=settings.history_cache_tokens,
+            )
         )
         self._observability = observability if observability is not None else Observability()
         runtime_owned = False
@@ -936,13 +940,12 @@ class CodingAgent:
             check_tool_limits()
             # 目录和本步骤的查询共享同一份不可变前缀，排除查询自身产生的事件。
             context = self._context
-            request_events = context.events
             snapshots: list[AssistantStreamSnapshot] = []
             try:
                 collected = self._request_model(
                     on_text_delta, snapshots,
                     messages=self._request_context_messages(context.request_messages),
-                    session_events=request_events,
+                    session_context=context,
                 )
                 assistant = _parse_assistant_message(collected.message)
                 if not assistant.tool_calls and (
@@ -1214,8 +1217,7 @@ class CodingAgent:
                     observability=self._observability,
                     async_task_manager=self._tasks,
                     session_id=context.session_id,
-                    session_events=context.events if call.name == "list_session_events" else None,
-                    session_context=context if call.name in {"search_session_events", "read_session_events"} else None,
+                    session_context=context if call.name in SESSION_HISTORY_TOOLS else None,
                     recovery_runtime=self._recovery_runtime,
                     skill_runtime=self._skill_runtime,
                     skill_step=step,
@@ -1329,7 +1331,7 @@ class CodingAgent:
         try:
             self._begin_status_run("plan")
             request_prompt = build_plan_request_prompt(prompt)
-            planning_messages = self._request_context_messages(self._context.request_messages)
+            planning_messages = self._request_context_messages(self._context.plan_messages)
             planning_messages.append({"role": "user", "content": request_prompt})
             answers: list[tuple[PlanClarificationQuestion, int]] = []
             seen_question_ids: set[str] = set()
@@ -1463,7 +1465,7 @@ class CodingAgent:
         *,
         messages: list[dict[str, Any]],
         allow_tools: bool = True,
-        session_events: tuple[SessionEvent, ...] = (),
+        session_context: SessionContext | None = None,
         response_format: dict[str, str] | None = None,
     ) -> _CollectedStream:
         if self._failed:
@@ -1483,7 +1485,7 @@ class CodingAgent:
             if response_format is not None:
                 request["response_format"] = response_format
             if allow_tools:
-                request.update(tools=tool_schemas_for_session(session_events), tool_choice="auto")
+                request.update(tools=tool_schemas_for_session(session_context or ()), tool_choice="auto")
             response_stream = self._client.chat.completions.create(**request)
             with self._generation_lock:
                 if self._failed or generation != self._generation or cancelled.is_set():

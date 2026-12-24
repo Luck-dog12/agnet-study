@@ -52,6 +52,7 @@ class ToolLoopTests(unittest.TestCase):
             ("list_session_events", "{}"),
             ("search_session_events", '{"query":"empty"}'),
             ("read_session_events", '{"turn":1}'),
+            ("read_session_events", '{"refs":["1:4:4-assistant"]}'),
         ):
             with self.subTest(tool=name):
                 agent, requests = self.agent([

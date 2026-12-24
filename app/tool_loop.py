@@ -47,9 +47,14 @@ def _outcome(result: SessionToolResultSnapshot | None) -> bytes | None:
             return None
         for field in ("skill_token", "inspection_token", "through_seq"):
             output.pop(field, None)
-        if "groups" in output:
-            # 同一轮的目录查询会追加自身，还会触发折叠。已闭合的范围
-            # 不可变，只需比较节点位置，不把本轮尾部增长当作新内容。
+        if "events" in output and "open_turn" in output:
+            # 同轮查询会追加自己的记录，仅比较已固定的事件，忽略进行中轮的增长。
+            output = [
+                (event["ref"], event["access"]) for event in output["events"]
+                if output["open_turn"] is None or event["turn"] != output["open_turn"]
+            ]
+        elif "groups" in output:
+            # 兼容旧版分组目录。
             output = [
                 (group["turn"], group["start_seq"], group["end_seq"], group["status"])
                 for group in output["groups"] if group["status"] != "open"

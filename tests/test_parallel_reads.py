@@ -93,7 +93,7 @@ class ParallelReadTests(unittest.TestCase):
         agent, requests = self.agent([
             ("index", "list_session_events", "{}"),
             ("search", "search_session_events", '{"query":"原文"}'),
-            ("turn", "read_session_events", '{"turn":1}'),
+            ("turn", "read_session_events", '{"refs":["1:4:4-assistant"]}'),
         ], prior=[reply(content="第一轮原文")])
         agent.run("第一轮")
         together = Barrier(3, timeout=5)
@@ -106,8 +106,10 @@ class ParallelReadTests(unittest.TestCase):
             agent.run("查历史")
         outputs = [json.loads(m["content"])["output"] for m in requests[-1]["messages"][-3:]]
         self.assertEqual([o["through_seq"] for o in outputs], [9, 9, 9])
-        self.assertEqual(outputs[0]["groups"][-1]["tool_call_count"], 0)
+        self.assertFalse(any(row["type"] == "tool/call" for row in outputs[0]["events"]))
         self.assertEqual(outputs[1]["hits"][0]["seq"], 4)
+        self.assertEqual(outputs[1]["hits"][0]["ref"], "1:4:4-assistant")
+        self.assertEqual(outputs[2]["blocks"][0]["ref"], outputs[1]["hits"][0]["ref"])
         self.assertEqual(outputs[2]["blocks"][-1]["content"], "第一轮原文")
 
     def test_width_limit_and_write_separate_the_read_groups(self):
