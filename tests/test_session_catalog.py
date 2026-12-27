@@ -1,16 +1,17 @@
 """会话工具的离线请求、标记编号、稳定翻页与历史兼容性。"""
 
+import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from app.agent import CodingAgent
+from app.agent import CodingAgent, message_to_sdk
 from app.config import Settings
 from app.observability import Observability
 from app.schemas import (
     AsyncTaskCompletedEventData, AsyncTaskStartedEventData, NormalHostEventData,
-    ToolCall, ToolCallEventData, ToolMessage, ToolResult, TurnStartEventData,
+    SessionEventReference, ToolCall, ToolCallEventData, ToolMessage, ToolResult, TurnStartEventData,
 )
 from app.workflow import (
     SessionEventError, SessionEventWorkflow, tool_call_snapshot, tool_result_snapshot,
@@ -80,6 +81,13 @@ class SessionCatalogTests(unittest.TestCase):
         self.assertEqual([block.seq for block in first.events], list(range(1, 10)))
         self.assertEqual([row.ref for row in first.events if row.access == "text"],
                          ["1:2:2-user", "1:4:4-assistant"])
+        self.assertEqual(first.open_turn, 2)
+        self.assertEqual(first.events[7].access, "hidden")
+        self.assertNotIn("2:8:8-user", messages[-1]["content"])
+        entries = json.loads(messages[-1]["content"])["output"]["events"]
+        for row in entries:
+            if row["access"] == "hidden":
+                self.assertNotIn("ref", row)
         second = ToolResult.model_validate_json(requests[3]["messages"][-1]["content"]).output
         self.assertNotIn("SECRET", first.model_dump_json() + second.model_dump_json())
         self.assertNotIn("through_seq", str(second.events))
@@ -92,6 +100,33 @@ class SessionCatalogTests(unittest.TestCase):
         agent.compact_history(summary="已完成", replace_start_seq=1, replace_end_seq=6)
         self.assertNotIn("SECRET_USER", str(agent.to_sdk_messages()))
         self.assertNotIn("SECRET_ANSWER", str(agent.to_sdk_messages()))
+
+    def test_sdk_omits_replaced_refs_without_modifying_the_host_result_or_summary(self):
+        completed(self.workflow)
+        self.workflow.append_compaction_summary(summary="摘要", replace_start_seq=1, replace_end_seq=6)
+        context = self.workflow.project_context("系统")
+        for args, summary in (({"seq": 2}, "0:7:7-summary"), ({"seq": 2, "through_seq": 3}, None)):
+            with self.subTest(args=args):
+                raw = call_tool(
+                    ToolCall(id="list", name="list_session_events", arguments=args),
+                    session_id=context.session_id, session_context=context,
+                )
+                host = ToolMessage.model_validate_json(raw)
+                sdk = message_to_sdk(host)
+                page = ToolResult.model_validate_json(sdk["content"]).output
+                self.assertEqual(page.summary_ref, summary)
+                self.assertEqual(page.events[0].access, "hidden")
+                self.assertIsNone(page.events[0].ref)
+                self.assertEqual(host.result.output.events[0].ref, "1:2:2-user")
+                self.assertEqual(host.model_dump_json(), raw)
+
+    def test_only_hidden_entries_may_omit_their_ref(self):
+        entry = {"turn": 1, "seq": 2, "type": "user/message", "details": {}}
+        for access in ("text", "metadata"):
+            with self.subTest(access=access), self.assertRaises(ValueError):
+                SessionEventReference(**entry, access=access)
+        with self.assertRaises(ValueError):
+            SessionEventReference(**entry, access="hidden", ref="1:3:3-user")
 
     def test_append_after_projection_does_not_advance_only_the_directory(self):
         client = FakeClient([

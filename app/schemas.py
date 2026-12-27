@@ -1113,8 +1113,18 @@ class LegacyListSessionEventsOutput(_StrictModel):
 
 class SessionEventReference(SessionEventBlock):
     turn: int | None = Field(ge=1)
-    ref: SessionEventRef
+    # 宿主保留每个事件的审计编号，模型收到的隐藏行省略 ref。
+    ref: SessionEventRef | None = Field(default=None, exclude_if=lambda value: value is None)
     access: Literal["text", "metadata", "hidden"]
+
+    @model_validator(mode="after")
+    def validate_ref(self) -> Self:
+        if self.ref is None:
+            if self.access != "hidden":
+                raise ValueError("可读取的事件必须提供标记编号")
+        elif not self.ref.startswith(f"{self.turn or 0}:{self.seq}:{self.seq}-"):
+            raise ValueError("带标记的编号与定位信息不符")
+        return self
 
 
 class ListSessionEventsOutput(_StrictModel):
@@ -1130,8 +1140,6 @@ class ListSessionEventsOutput(_StrictModel):
         for index, event in enumerate(self.events):
             if event.seq > self.through_seq or event.seq != self.events[0].seq + index:
                 raise ValueError("编号页超出快照或不连续")
-            if not event.ref.startswith(f"{event.turn or 0}:{event.seq}:{event.seq}-"):
-                raise ValueError("带标记的编号与定位信息不符")
         return self
 
 

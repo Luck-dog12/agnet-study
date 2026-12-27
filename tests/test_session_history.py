@@ -249,6 +249,10 @@ class SessionHistoryTests(unittest.TestCase):
                 (9, "assistant/message", "第一轮结论"),
             ])
             self.assertEqual(output.blocks[1].details["tool_calls"], 1)
+            self.assertEqual([b.ref for b in output.blocks], [
+                "1:2:2-user", None, "1:5:5-tooluse", "1:6:6-toolresult", "1:9:9-assistant",
+            ])
+            self.assertEqual(self.invoke("read_session_events", turn=1).output.blocks[1].ref, "1:4:4-assistant")
             self.assertEqual(output.blocks[2].details["tool_name"], "read_file")
             self.assertEqual(output.blocks[3].details["assistant_seq"], 4)
             self.assertEqual(output.blocks[3].details["call_seq"], 5)

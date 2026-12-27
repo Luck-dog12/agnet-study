@@ -178,7 +178,8 @@ flowchart TD
 
 查询表将每个 `seq` 关联到一个 `ref`。例如 `1:5:5-tooluse` 表示父目录 1、事件 5、
 内部标记 `5-tooluse`。两个 5 必须相等，轮号和类型也必须与当前会话的查询表一致。
-轮外事件用前缀 `0`，不占用父目录号。模型只需原样传回编号。下表节选同一轮的几条记录。
+轮外事件用前缀 `0`，不占用父目录号。内部查询表保留所有编号。发给模型的列表只为
+`text` 和 `metadata` 记录提供可复制的 `ref`。下表节选同一轮的几条记录。
 
 | 标记编号 | 事件 | 可查内容 |
 | --- | --- | --- |
@@ -241,6 +242,10 @@ flowchart TD
 关键词或旧编号绕过。查询始终受同一会话、同一模型步骤的事件上界 `through_seq` 约束。
 按编号每次最多 8 条，长文本按 `next_offset` 续读。旧的 `turn`、`seqs` 读取参数继续兼容。
 更多示例见[历史查询指南](data/user_guide.md#按需查找历史正文)。
+
+目录中的 `hidden` 表示当前快照不允许读取该事件。当前轮请直接使用已有上下文。
+旧正文被摘要替换时，按轮号或事件号列举，使用返回的 `summary_ref`。
+不要根据 `seq` 拼接编号，混入一条不可读事件就会导致整批读取失败。
 
 ### 并发读取
 
@@ -377,6 +382,19 @@ Get-ChildItem Env:RUN_* | ForEach-Object { Set-Item -LiteralPath ("Env:" + $_.Na
 ```
 
 真实云测试有独立开关，需要有效凭据并会创建收费资源；执行前按运行手册确认测试范围、清理和验证步骤。具体历史验证结果与尚未完成的工作见 [项目进度](AGENT_STATUS.md) 和 [云端验证报告](ALIYUN_CLOUD_VALIDATION_REPORT.md)。
+
+[历史查阅实测](tests/test_session_history_live_e2e.py) 使用项目配置的 DeepSeek 接口和内存中的合成会话。
+它关闭自动历史缓存，检查模型能否从目录选择已结束轮次的用户消息并读回随机代号。
+测试最多发起 5 次模型请求，可能产生费用，不需要连接部署的 Harness 服务。
+
+```powershell
+$env:RUN_SESSION_HISTORY_LIVE_E2E = "1"
+try {
+    .\.venv\Scripts\python.exe -m unittest tests.test_session_history_live_e2e -v
+} finally {
+    Remove-Item Env:RUN_SESSION_HISTORY_LIVE_E2E -ErrorAction SilentlyContinue
+}
+```
 
 统一状态查询有独立的真实模型测试，覆盖流式执行与完成、生成中主动停止，以及一次
 固定的本地后台计算。它使用现有模型配置并产生模型请求费用，最多 5 次请求，不创建云沙箱；

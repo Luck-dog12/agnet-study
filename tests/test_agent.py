@@ -943,6 +943,16 @@ class AgentTests(unittest.TestCase):
             agent.run("任务")
         self.assertNotIn("fake-key", str(raised.exception))
 
+    def test_http_402_reports_insufficient_balance_without_provider_details(self):
+        class APIStatusError(RuntimeError):
+            status_code = 402
+
+        agent, _ = self.agent([APIStatusError("fake-key secret")])
+        with self.assertRaisesRegex(AgentRequestError, "余额不足") as raised:
+            agent.run("任务")
+        self.assertIn("402", str(raised.exception))
+        self.assertNotIn("fake-key", str(raised.exception))
+
     def test_invalid_tool_result_or_correlation_is_rejected(self):
         agent, _ = self.agent([reply(calls=[("expected", "read_file", '{}')])])
         wrong = ToolMessage(

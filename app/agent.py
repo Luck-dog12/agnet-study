@@ -62,7 +62,9 @@ from app.schemas import (
     AssistantMessage,
     AssistantMessageEventData,
     AssistantStreamSnapshot,
+    ListSessionEventsOutput,
     Message,
+    ReadSessionTurnOutput,
     RecoveryResolutionEventData,
     ResolveRecoveryArguments,
     SessionEvent,
@@ -150,6 +152,7 @@ _REQUEST_ERROR_MESSAGES = {
     "connection": "模型请求失败：无法连接模型服务。",
     "rate_limit": "模型请求失败：服务限流，请稍后重试。",
     "auth": "模型请求失败：认证或权限配置无效。",
+    "insufficient_balance": "模型请求失败：账户余额不足（HTTP 402），请检查模型账户的计费状态。",
     "server": "模型请求失败：模型服务端暂时异常。",
     "context": "模型请求失败：上下文超过模型限制，当前版本尚未自动摘要长会话。",
     "bad_request": "模型请求失败：模型服务拒绝了请求格式。",
@@ -161,6 +164,8 @@ def _classify_request_error(error: BaseException) -> str:
     """只使用类名和 HTTP 状态码，不读取或回显异常正文。"""
     name = type(error).__name__.casefold()
     status = getattr(error, "status_code", None)
+    if status == 402:
+        return "insufficient_balance"
     if "timeout" in name:
         return "timeout"
     if "connection" in name:
@@ -468,6 +473,22 @@ def _collect_streamed_message(
     )
 
 
+def _tool_result_to_sdk(result: ToolResult) -> str:
+    """只向模型提供可读取的 ref，保留宿主和已提交日志里的完整编号。"""
+    output = result.output
+    if isinstance(output, ListSessionEventsOutput):
+        hidden = {i: {"ref"} for i, row in enumerate(output.events) if row.access == "hidden"}
+        return result.model_dump_json(exclude={"output": {"events": hidden}})
+    if isinstance(output, ReadSessionTurnOutput):
+        # 整轮读取中只有工具调用能在正文为空时仍凭 ref 查阅元数据。
+        placeholders = {
+            i: {"ref"} for i, block in enumerate(output.blocks)
+            if not block.content and block.type != "tool/call"
+        }
+        return result.model_dump_json(exclude={"output": {"blocks": placeholders}})
+    return result.model_dump_json()
+
+
 def message_to_sdk(message: Message) -> dict[str, Any]:
     """把一条内部 Message 转成 Chat Completions 的 messages 元素。
 
@@ -505,7 +526,7 @@ def message_to_sdk(message: Message) -> dict[str, Any]:
         return {
             "role": "tool",
             "tool_call_id": message.tool_call_id,
-            "content": message.result.model_dump_json(),
+            "content": _tool_result_to_sdk(message.result),
         }
     raise TypeError("不支持的内部消息类型。")
 
