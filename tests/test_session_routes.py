@@ -148,25 +148,72 @@ class SessionRouteTests(unittest.TestCase):
                 self.assertEqual(query(context, "read_session_events", refs=["1:4:4-assistant"]).status, "success")
                 self.assertEqual(query(context, "read_session_events", refs=["2:12:12-toolresult"]).status, "error")
 
-    def test_tampering_or_a_hidden_event_invalidates_the_entire_read(self):
+    def test_bad_references_cannot_return_other_event_bodies_in_a_batch(self):
         with SessionEventWorkflow.in_memory() as workflow:
             completed(workflow)
             completed(workflow)
             notice(workflow)
             context = workflow.project_context("系统")
-            for ref in (
-                "1:4:5-assistant", "2:4:4-assistant", "1:4:4-user", "1:04:4-assistant",
-                "1:3:3-stepstart", "1:5:5-tooluse", "0:13:13-normal", "1:15:15-user",
-                "1:4:4-assistant\n", "1:4:4-unknown", "0:4:4-assistant", "1:4:4-assistant ",
-            ):
+            for ref in ("1:04:4-assistant", "1:4:4-assistant\n", "1:4:4-assistant "):
                 with self.subTest(ref=ref):
                     result = query(context, "read_session_events", refs=["1:2:2-user", ref])
                     self.assertEqual(result.status, "error")
                     self.assertEqual(result.output, "")
+            for ref, turn, reason in (
+                ("1:4:5-assistant", None, "reference_mismatch"),
+                ("2:4:4-assistant", 2, "reference_mismatch"),
+                ("1:4:4-user", 1, "reference_mismatch"),
+                ("1:3:3-stepstart", 1, "hidden"),
+                ("1:5:5-tooluse", 1, "reference_mismatch"),
+                ("0:13:13-normal", None, "hidden"),
+                ("1:15:15-user", 1, "reference_mismatch"),
+                ("1:4:4-unknown", 1, "reference_mismatch"),
+                ("0:4:4-assistant", None, "reference_mismatch"),
+            ):
+                with self.subTest(ref=ref):
+                    result = query(context, "read_session_events", refs=["1:2:2-user", ref])
+                    self.assertEqual(result.status, "success")
+                    self.assertEqual([(b.seq, b.content) for b in result.output.blocks], [(2, "任务")])
+                    skip, = result.output.skipped
+                    self.assertEqual((skip.index, skip.turn, skip.reason), (1, turn, reason))
+                    self.assertNotIn(ref, result.model_dump_json())
+                    self.assertNotIn("回答", result.model_dump_json())
+                    self.assertEqual(query(context, "read_session_events", refs=[ref]).status, "error")
             for args in ({"turn": 1}, {"seqs": [4]}, {"cursor": "4:1"}):
                 result = query(context, "read_session_events", refs=["1:4:4-assistant"], **args)
                 self.assertEqual(result.status, "error")
             self.assertEqual(workflow.events, context.events)
+
+    def test_user_turns_respect_summary_watermarks_order_and_paging(self):
+        with SessionEventWorkflow.in_memory() as workflow:
+            for _ in range(3):
+                completed(workflow)
+            workflow.append_compaction_summary(summary="仅摘要", replace_start_seq=1, replace_end_seq=6)
+            context = workflow.project_context("系统")
+            preview = query(context, "list_session_events", turns=[1, 2, 3], through_seq=10).output
+            self.assertEqual([s.user_access for s in preview.turn_access], ["hidden", "open", "unknown_turn"])
+            self.assertNotIn("0:19:19-summary", preview.model_dump_json())
+            current = query(context, "list_session_events", turn=1, limit=1).output.turn_access[0]
+            self.assertEqual((current.access, current.user_access, current.summary_ref),
+                             ("summary", "summarized", "0:19:19-summary"))
+            page = query(context, "read_session_events", user_turns=[3, 1, 2], max_chars=1).output
+            self.assertEqual([(b.turn, b.content, b.next_offset) for b in page.blocks], [(3, "任", 1), (2, "任", 1)])
+            skip, = page.skipped
+            self.assertEqual((skip.index, skip.turn, skip.reason, skip.summary_ref),
+                             (1, 1, "summarized", current.summary_ref))
+            self.assertNotIn("仅摘要", page.model_dump_json())
+            suffix = query(context, "read_session_events", user_turns=[3], offset=1).output
+            self.assertEqual(suffix.blocks[0].content, "务")
+            none = query(context, "read_session_events", user_turns=[1, 4]).output
+            self.assertEqual(none.blocks, [])
+            self.assertEqual([s.reason for s in none.skipped], ["summarized", "unknown_turn"])
+            self.assertNotIn("任务", none.model_dump_json())
+            for args in ({"user_turns": []}, {"user_turns": [1, 1]}, {"user_turns": [True]},
+                         {"user_turns": list(range(1, 10))}, {"user_turns": [1], "turn": 1},
+                         {"user_turns": [2, 3], "offset": 1}, {"user_turns": [2], "cursor": "1:0"}):
+                self.assertEqual(query(context, "read_session_events", **args).status, "error")
+            for args in ({"turns": []}, {"turns": [1, 1]}, {"turns": [1], "seq": 2}, {"turns": [1], "limit": 1}):
+                self.assertEqual(query(context, "list_session_events", **args).status, "error")
 
     def test_summary_redirects_each_covered_route_and_revokes_old_references(self):
         with SessionEventWorkflow.in_memory() as workflow:

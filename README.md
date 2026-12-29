@@ -233,6 +233,8 @@ flowchart TD
 | 需求 | 只读工具 | 参数示例 |
 | --- | --- | --- |
 | 列出第 1 轮的标记编号 | `list_session_events` | `{"turn":1}` |
+| 只检查几轮的可读性 | `list_session_events` | `{"turns":[1,2,3]}` |
+| 按轮号查用户原话 | `read_session_events` | `{"user_turns":[1,3]}` |
 | 用事件号定位一条记录 | `list_session_events` | `{"seq":5}` |
 | 反查同时包含“沙箱”和“配置”的事件 | `search_session_events` | `{"query":"沙箱 配置"}` |
 | 按返回的编号读取调用信息及对应结果 | `read_session_events` | `{"refs":["1:5:5-tooluse","1:6:6-toolresult"]}` |
@@ -243,9 +245,10 @@ flowchart TD
 按编号每次最多 8 条，长文本按 `next_offset` 续读。旧的 `turn`、`seqs` 读取参数继续兼容。
 更多示例见[历史查询指南](data/user_guide.md#按需查找历史正文)。
 
-目录中的 `hidden` 表示当前快照不允许读取该事件。当前轮请直接使用已有上下文。
-旧正文被摘要替换时，按轮号或事件号列举，使用返回的 `summary_ref`。
-不要根据 `seq` 拼接编号，混入一条不可读事件就会导致整批读取失败。
+目录会提前标出近期不能用 `user_turns` 查询的轮次及原因。列举结果的 `turn_access` 区分整轮可读性
+和用户原话可读性。批量查阅时，`blocks` 按请求顺序返回可读内容，`skipped` 逐项列出从零开始的
+下标、轮号和原因。当前轮直接使用上下文，旧正文被替换时用可见的 `summary_ref` 查摘要。
+只复制目录或搜索返回的完整编号。参数格式不合法、超过数量上限或混用选择方式仍会报错。
 
 ### 并发读取
 

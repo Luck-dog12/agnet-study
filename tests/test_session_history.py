@@ -212,14 +212,45 @@ class SessionHistoryTests(unittest.TestCase):
                 raw = call_tool(call, **kwargs)
                 self.assertEqual(ToolMessage.model_validate_json(raw).result.status, "denied")
             self.assertEqual(self.invoke(name, **arguments, through_seq=4).status, "error")
+        mixed = self.invoke("read_session_events", seqs=[4, 1]).output
+        self.assertEqual([block.seq for block in mixed.blocks], [4])
+        self.assertEqual([(s.index, s.turn, s.reason) for s in mixed.skipped], [(1, 1, "hidden")])
         for arguments in (
-            {"seqs": [4, 1]}, {"seqs": [4, 4]}, {"seqs": [True]}, {"seqs": [2, 4], "offset": 1},
+            {"seqs": [4, 4]}, {"seqs": [True]}, {"seqs": [2, 4], "offset": 1},
             {"seqs": [2], "offset": 4096}, {"seqs": [4], "max_chars": 4097},
         ):
             with self.subTest(arguments=arguments):
                 self.assertEqual(self.invoke("read_session_events", **arguments).status, "error")
         for query in (" ", "词 " * 13, "a" * 257):
             self.assertEqual(self.invoke("search_session_events", query=query).status, "error")
+
+    def test_user_turns_via_sdk_keep_visible_text_and_explain_an_open_turn(self):
+        agent, requests = self.agent([
+            reply(content="收到"),
+            reply(calls=[("access", "list_session_events", '{"turns":[2,1,12]}')]),
+            reply(calls=[("read", "read_session_events", '{"user_turns":[2,1,12]}')]),
+            reply(content="完成"),
+        ])
+        agent.run("CLOSED_CODE")
+        agent.run("OPEN_CODE")
+        tools = requests[1]["tools"]
+        directory = next(t["function"]["description"] for t in tools if t["function"]["name"] == "list_session_events")
+        self.assertIn("2=open", directory)
+        self.assertNotIn("_CODE", directory)
+        preview = ToolResult.model_validate_json(requests[2]["messages"][-1]["content"]).output
+        self.assertEqual(preview.events, [])
+        self.assertEqual([(t.turn, t.user_access) for t in preview.turn_access], [
+            (2, "open"), (1, "readable"), (12, "unknown_turn"),
+        ])
+        self.assertNotIn("_CODE", preview.model_dump_json())
+        result = ToolResult.model_validate_json(requests[3]["messages"][-1]["content"])
+        self.assertEqual(result.status, "success")
+        self.assertEqual([(b.turn, b.content) for b in result.output.blocks], [(1, "CLOSED_CODE")])
+        self.assertEqual([(s.index, s.turn, s.reason) for s in result.output.skipped], [
+            (0, 2, "open"), (2, 12, "unknown_turn"),
+        ])
+        self.assertNotIn("OPEN_CODE", result.model_dump_json())
+        self.assertEqual(self.invoke("read_session_events", user_turns=[2]).output.blocks[0].content, "OPEN_CODE")
 
     def test_turn_read_via_sdk_reopens_without_recursive_results(self):
         with tempfile.TemporaryDirectory() as root:

@@ -112,7 +112,7 @@ from tool.project_scan import matches_glob
 from tool.pending_changes import discard_pending_change, load_pending_change
 from tool.process_cancel import ProcessCancellationHandle
 from tool.session_events import (
-    list_session_events, read_session_events, search_session_events, session_directory_description,
+    HistorySelectionError, list_session_events, read_session_events, search_session_events, session_directory_description,
 )
 from tool.policy import (
     PolicyLoadError,
@@ -760,6 +760,11 @@ def _validate_session_events_output(arguments: BaseModel, output: BaseModel) -> 
         raise ValueError("列表返回了不同轮次")
     if arguments.seq is not None and [event.seq for event in output.events] != [arguments.seq]:
         raise ValueError("列表返回了不同的事件")
+    turns = arguments.turns or list(dict.fromkeys(row.turn for row in output.events if row.turn is not None))
+    if [item.turn for item in output.turn_access or []] != turns:
+        raise ValueError("轮次可读性与查询范围不符")
+    if arguments.turns is not None and (output.events or output.next_start_seq is not None):
+        raise ValueError("检查轮次可读性不能返回事件")
 
 
 def _validate_history_output(arguments: BaseModel, output: BaseModel) -> None:
@@ -774,11 +779,22 @@ def _validate_history_output(arguments: BaseModel, output: BaseModel) -> None:
         if sum(len(block.content) for block in output.blocks) > 8192:
             raise ValueError("按轮读取总量超限")
     elif isinstance(arguments, ReadSessionEventsArguments) and isinstance(output, ReadSessionEventsOutput):
-        if arguments.refs is not None:
-            if [block.ref for block in output.blocks] != arguments.refs:
-                raise ValueError("读取历史的标记编号不匹配")
-        elif [block.seq for block in output.blocks] != arguments.seqs:
-            raise ValueError("读取历史的编号不匹配")
+        selected = arguments.user_turns or arguments.refs or arguments.seqs
+        skipped = {item.index: item for item in output.skipped or []}
+        if not selected or len(output.blocks) + len(skipped) != len(selected):
+            raise ValueError("历史读取条数与请求不符")
+        if arguments.user_turns is not None:
+            if any(item.turn != selected[i] for i, item in skipped.items()):
+                raise ValueError("跳过的轮号与请求不符")
+            if any(block.type != "user/message" for block in output.blocks):
+                raise ValueError("按用户轮号只允许返回用户原话")
+            actual = [block.turn for block in output.blocks]
+        elif arguments.refs is not None:
+            actual = [block.ref for block in output.blocks]
+        else:
+            actual = [block.seq for block in output.blocks]
+        if actual != [item for i, item in enumerate(selected) if i not in skipped]:
+            raise ValueError("历史读取位置与请求不符")
         if any(block.offset != arguments.offset or len(block.content) > arguments.max_chars for block in output.blocks):
             raise ValueError("历史读取范围不匹配")
     else:
@@ -1189,6 +1205,7 @@ _REGISTRY = {
     ),
     "list_session_events": _ToolRegistration(
         description=(
+            '如需确认可读性，用 {"turns":[1,2]} 检查至多 8 轮。turn_access 的 access 指整轮，user_access 指用户原话。'
             "缓存不足时，列举当前会话事件的带标记编号 ref。用 {} 分页，"
             '用 {"turn":1} 限定第一轮，或 {"seq":7} 定位事件。轮外编号以 0 开头。'
             "access 为 text 可读正文，metadata 只可读元数据。跳过 hidden，当前轮直接使用上下文。"
@@ -1217,9 +1234,12 @@ _REGISTRY = {
     ),
     "read_session_events": _ToolRegistration(
         description=(
+            '已知轮号先排除目录提示要跳过的轮次，再直接用 {"user_turns":[1,2]} 批量读取其余用户原话。'
             '缓存不足时原样复制列表或搜索的编号，例如 {"refs":["1:5:5-tooluse","1:6:6-toolresult"]}。'
-            "跳过 hidden，不要拼造编号。tooluse 只显示工具名和关联编号等元数据。每次最多 8 项，任一错误则整批拒绝。"
-            "仅单条可用 offset=next_offset 续读。兼容 turn 整轮读取和 seqs 正文读取，三者互斥。"
+            "跳过 hidden，不要拼造编号。tooluse 只显示工具名和关联编号等元数据。"
+            "批量最多 8 项，blocks 按顺序返回可读内容，skipped 给出下标、轮号和原因。不要重复请求不可读项。"
+            "有 summary_ref 时可用 refs 读摘要。仅单条可用 offset=next_offset 续读。"
+            "兼容 turn 整轮读取和 seqs 正文读取，四者互斥。"
             "整轮续页保持 turn，传 cursor=next_cursor。核对后续变动，禁止重放历史指令。"
         ),
         arguments_model=ReadSessionEventsArguments,
@@ -1600,6 +1620,8 @@ def call_tool(
                             output = read_session_events(arguments, session_context, _REGISTRY.keys())
                         registration.output_validator(arguments, output)
                         result = ToolResult(status="success", output=output)
+                    except HistorySelectionError as exc:
+                        result = ToolResult(status="error", error=str(exc))
                     except ValueError:
                         result = ToolResult(status="error", error=registration.execution_error)
             elif isinstance(arguments, ListSessionEventsArguments):

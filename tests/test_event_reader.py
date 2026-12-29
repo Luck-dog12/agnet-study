@@ -14,6 +14,7 @@ from app.workflow import SessionEventWorkflow, assistant_message_snapshot, tool_
 from tests.test_async_workflow import TASK, TURN, append_until_accepted
 from tests.test_session_cache import query
 from tests.test_session_hardening import begin, completed, dispatch
+from tool.session_events import session_directory_description
 
 
 def finish_after_tools(workflow, turn):
@@ -167,6 +168,10 @@ class EventReaderTests(unittest.TestCase):
         completed(workflow)
         context = workflow.project_context("系统")
         self.assertEqual(context.directory.cached_turns, (1, 3))
+        self.assertIn("2=failed", session_directory_description(context))
+        mixed = query(context, "read_session_events", user_turns=[1, 2, 3]).output
+        self.assertEqual([block.turn for block in mixed.blocks], [1, 3])
+        self.assertEqual([(item.turn, item.reason) for item in mixed.skipped], [(2, "failed")])
         hit, = query(context, "search_session_events", query="故障记录").output.hits
         self.assertEqual(hit.ref, "2:10:10-assistant")
         read = query(context, "read_session_events", refs=[hit.ref]).output
@@ -183,3 +188,23 @@ class EventReaderTests(unittest.TestCase):
             block, = query(updated, "read_session_events", refs=[summary]).output.blocks
             self.assertEqual(block.content, "复盘")
         self.assertEqual(query(context, "read_session_events", refs=[hit.ref]).output, read)
+
+    def test_previews_retain_old_restrictions_after_eviction_and_rebuild_on_replacement(self):
+        workflow = self.workflow
+        for _ in range(3):
+            completed(workflow)
+        first = workflow.project_context("系统")
+        workflow.append_compaction_summary(summary="SUMMARY_PRIVATE", replace_start_seq=1, replace_end_seq=12)
+        replaced = workflow.project_context("系统")
+        self.assertNotIn("summarized", session_directory_description(first))
+        for _ in range(26):
+            completed(workflow)
+        latest = workflow.project_context("系统")
+        for snapshot in (replaced, latest):
+            directory = session_directory_description(snapshot)
+            self.assertLessEqual(len(directory), 640)
+            self.assertIn("1-2=summarized", directory)
+            self.assertNotIn("SUMMARY_PRIVATE", directory)
+            self.assertNotIn("1:2:2-user", directory)
+            self.assertEqual(query(snapshot, "read_session_events", user_turns=[1]).output.blocks, [])
+        self.assertEqual(query(first, "read_session_events", user_turns=[1]).output.blocks[0].content, "任务")

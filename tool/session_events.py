@@ -15,6 +15,7 @@ from app.schemas import (
     SearchSessionEventsOutput,
     SessionEvent,
     SessionEventReference,
+    SkippedHistoryItem,
     TurnHistoryBlock,
 )
 from app.session_directory import DirectoryIndex, ProjectedEvent, SessionEventReader
@@ -22,6 +23,15 @@ from app.workflow import SessionContext
 
 
 _DESCRIPTION_BUDGET = 640
+
+
+class HistorySelectionError(ValueError):
+    """单项查询只公开已经验证过的轮号、固定原因和可见摘要编号。"""
+
+    def __init__(self, item: SkippedHistoryItem) -> None:
+        where = f"第 {item.turn} 轮" if item.turn is not None else "所选事件"
+        follow = f"请读取 summary_ref={item.summary_ref}。" if item.summary_ref else "请核对 list_session_events。"
+        super().__init__(f"{where}不可读取（{item.reason}）。{follow}")
 
 
 def _reader(source: SessionContext | tuple[SessionEvent, ...]) -> SessionEventReader:
@@ -33,12 +43,25 @@ def _reader(source: SessionContext | tuple[SessionEvent, ...]) -> SessionEventRe
     return SessionEventReader(source, index.snapshot())
 
 
+def _restricted_turns(reader: SessionEventReader) -> str:
+    """限制预告开销。更早轮次和被省略的区间可按轮号另查。"""
+    labels = []
+    for span in reversed(reader.restricted[-8:]):
+        numbers = str(span.first) if span.first == span.last else f"{span.first}-{span.last}"
+        labels.append(f"{numbers}={span.reason}")
+    if not labels:
+        return ""
+    follow = "更早的限制已省略，可用 turns 核对。" if len(reader.restricted) > 8 else "其余已知轮次直接读原话，无需再列举。"
+    return "user_turns 跳过 " + "，".join(labels) + "。" + follow
+
+
 def session_directory_description(events: SessionContext | tuple[SessionEvent, ...]) -> str:
     """模型优先看到最近可读的标记编号。说明中不包含正文、参数、调用 ID。"""
     reader = _reader(events)
     directory = reader.directory
     text = f"当前会话 through_seq={len(reader.events)}，共{len(directory.parents)}轮。"
     if isinstance(events, SessionContext):
+        text += _restricted_turns(reader)
         text += f"已附历史约{directory.cached_tokens} tokens。最近可读编号（新到旧）"
         refs = []
         for entry in reversed(events.history[-24:]):
@@ -73,6 +96,13 @@ def list_session_events(
         events = events[:arguments.through_seq]
         directory = directory.prefix(events)
 
+    open_turn = directory.parents[-1].turn if directory.parents and directory.parents[-1].status == "open" else None
+    if arguments.turns is not None:
+        return ListSessionEventsOutput(
+            through_seq=len(events), turn_count=len(directory.parents), open_turn=open_turn,
+            turn_access=[reader.turn_access(turn, directory) for turn in arguments.turns],
+            events=[], next_start_seq=None,
+        )
     turn = arguments.turn
     if arguments.seq is not None:
         if arguments.seq > len(events):
@@ -83,14 +113,6 @@ def list_session_events(
     if start not in numbers and (numbers or arguments.seq or arguments.start_seq):
         raise ValueError("起始编号超出查询范围")
     stop = min(numbers.stop, start + (1 if arguments.seq else arguments.limit))
-    open_turn = None
-    if directory.parents and directory.parents[-1].status == "open":
-        open_turn = directory.parents[-1].turn
-    summary_ref = None
-    if turn is not None and turn != open_turn:
-        source = reader.turn_source(turn)
-        if source and source.type == "compaction/summary" and source.seq <= len(events):
-            summary_ref = directory.row(source.seq).ref
     page = []
     for seq in range(start, stop):
         row = directory.row(seq)
@@ -99,10 +121,14 @@ def list_session_events(
             turn=row.turn, seq=seq, type=events[seq - 1].type, ref=row.ref, access=access,
             details=reader.details(seq, tool_names),
         ))
+    statuses = {
+        n: reader.turn_access(n, directory)
+        for n in dict.fromkeys(row.turn for row in page if row.turn is not None)
+    }
     return ListSessionEventsOutput(
         through_seq=len(events), turn_count=len(directory.parents), open_turn=open_turn, events=page,
         next_start_seq=stop if arguments.seq is None and stop < numbers.stop else None,
-        summary_ref=summary_ref,
+        turn_access=list(statuses.values()), summary_ref=statuses[turn].summary_ref if turn is not None else None,
     )
 
 
@@ -144,9 +170,11 @@ def _read_turn(
     turn = arguments.turn
     assert turn is not None
     reader = context.reader
+    status = reader.turn_access(turn)
+    if status.access == "unavailable":
+        raise HistorySelectionError(SkippedHistoryItem(index=0, turn=turn, reason=status.user_access))
     source = reader.turn_source(turn)
-    if source is None:
-        raise ValueError("该轮未进入可读历史")
+    assert source is not None
     span = reader.directory.parents[turn - 1]
     order = reader.turn_seqs(turn, include_metadata=True)
     index = offset = 0
@@ -182,6 +210,47 @@ def _read_turn(
     )
 
 
+def _select_event(
+    reader: SessionEventReader, args: ReadSessionEventsArguments, index: int,
+) -> int | SkippedHistoryItem:
+    if args.user_turns is not None:
+        turn = args.user_turns[index]
+        status = reader.turn_access(turn)
+        if status.user_access != "readable":
+            return SkippedHistoryItem(
+                index=index, turn=turn, reason=status.user_access, summary_ref=status.summary_ref,
+            )
+        return reader.visible.sources[turn]
+
+    if args.refs is not None:
+        ref = args.refs[index]
+        try:
+            row = reader.directory.resolve(ref)
+        except ValueError:
+            # 不从错误引用指向的真实事件补出轮号，也不回显用户传入的原始引用。
+            parent, seq, tagged = ref.split(":")
+            turn = int(parent) if tagged.startswith(seq + "-") and parent != "0" else None
+            return SkippedHistoryItem(index=index, turn=turn, reason="reference_mismatch")
+    else:
+        assert args.seqs is not None
+        seq = args.seqs[index]
+        if seq > len(reader.events):
+            return SkippedHistoryItem(index=index, turn=None, reason="unknown_event")
+        row = reader.directory.row(seq)
+
+    access = reader.access(row.seq)
+    if access == "hidden":
+        status = reader.turn_access(row.turn) if row.turn is not None else None
+        return SkippedHistoryItem(
+            index=index, turn=row.turn,
+            reason=status.user_access if status and status.access != "readable" else "hidden",
+            summary_ref=status.summary_ref if status else None,
+        )
+    if access == "metadata" and not args.refs:
+        return SkippedHistoryItem(index=index, turn=row.turn, reason="requires_ref")
+    return row.seq
+
+
 def read_session_events(
     arguments: ReadSessionEventsArguments, context: SessionContext,
     tool_names: Set[str] = frozenset(),
@@ -189,14 +258,18 @@ def read_session_events(
     if arguments.turn is not None:
         return _read_turn(arguments, context, tool_names)
     reader = context.reader
-    if arguments.refs:
-        requested = [reader.directory.resolve(ref).seq for ref in arguments.refs]
-    else:
-        assert arguments.seqs is not None
-        requested = arguments.seqs
+    requested = arguments.refs or arguments.seqs or arguments.user_turns
+    assert requested is not None
     blocks = []
+    skipped = []
     size = min(arguments.max_chars, 8192 // len(requested))
-    for seq in requested:
+    for index in range(len(requested)):
+        seq = _select_event(reader, arguments, index)
+        if isinstance(seq, SkippedHistoryItem):
+            if len(requested) == 1 and arguments.user_turns is None:
+                raise HistorySelectionError(seq)
+            skipped.append(seq)
+            continue
         entry = reader.read(seq)
         if entry.access == "metadata":
             if not arguments.refs or arguments.offset:
@@ -215,4 +288,4 @@ def read_session_events(
             **_location(entry, start),
             content=text[start:stop], next_offset=stop if stop < len(text) else None,
         ))
-    return ReadSessionEventsOutput(through_seq=context.through_seq, blocks=blocks)
+    return ReadSessionEventsOutput(through_seq=context.through_seq, blocks=blocks, skipped=skipped)

@@ -1046,6 +1046,9 @@ SessionEventRef: TypeAlias = Annotated[
 class ListSessionEventsArguments(_StrictModel):
     """只读列举带标记的事件编号。可限定轮号，或单独定位一个事件。"""
 
+    turns: list[Annotated[int, Field(ge=1)]] | None = Field(
+        default=None, min_length=1, max_length=8, description="仅检查这些轮的可读性，轮号不能重复"
+    )
     turn: int | None = Field(default=None, ge=1, description="从 1 开始的轮号")
     seq: int | None = Field(default=None, ge=1, description="单个事件的原始编号")
     start_seq: int | None = Field(default=None, ge=1, description="上一页返回的 next_start_seq")
@@ -1054,6 +1057,11 @@ class ListSessionEventsArguments(_StrictModel):
 
     @model_validator(mode="after")
     def validate_selector(self) -> Self:
+        if self.turns is not None:
+            if any(item is not None for item in (self.turn, self.seq, self.start_seq)) or "limit" in self.model_fields_set:
+                raise ValueError("turns 只能与 through_seq 同用")
+            if len(set(self.turns)) != len(self.turns):
+                raise ValueError("轮号不能重复")
         if self.seq is not None and (self.turn is not None or self.start_seq is not None):
             raise ValueError("按 seq 定位不能同时指定 turn 或 start_seq")
         return self
@@ -1127,11 +1135,24 @@ class SessionEventReference(SessionEventBlock):
         return self
 
 
+UserTurnReason: TypeAlias = Literal[
+    "open", "summarized", "unknown_turn", "uncertain", "failed", "hidden", "no_user_text", "multiple_users",
+]
+
+
+class TurnAccess(_StrictModel):
+    turn: int = Field(ge=1)
+    access: Literal["readable", "summary", "unavailable"]
+    user_access: Literal["readable"] | UserTurnReason
+    summary_ref: SessionEventRef | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class ListSessionEventsOutput(_StrictModel):
     through_seq: int = Field(ge=0)
     turn_count: int = Field(ge=0)
     open_turn: int | None = Field(ge=1)
     events: list[SessionEventReference] = Field(max_length=32)
+    turn_access: list[TurnAccess] | None = Field(default=None, max_length=32, exclude_if=lambda value: value is None)
     next_start_seq: int | None = Field(ge=1)
     summary_ref: SessionEventRef | None = None
 
@@ -1159,17 +1180,20 @@ TurnReadCursor: TypeAlias = Annotated[str, StringConstraints(pattern=r"^[1-9][0-
 
 
 class ReadSessionEventsArguments(_StrictModel):
-    """优先按带标记的编号 refs 读取，兼容按 turn 或 seqs 读取。"""
+    """按用户轮号、整轮或精确事件编号读取。"""
 
+    user_turns: list[Annotated[int, Field(ge=1)]] | None = Field(
+        default=None, min_length=1, max_length=8, description="按轮号读取唯一可读的用户原话，轮号不能重复"
+    )
     refs: list[SessionEventRef] | None = Field(
         default=None, min_length=1, max_length=8, description="从列表或搜索结果原样复制 ref，最多 8 项"
     )
-    turn: int | None = Field(default=None, ge=1, description="按轮号读取，不能同时传 refs 或 seqs")
+    turn: int | None = Field(default=None, ge=1, description="读取整轮")
     cursor: TurnReadCursor | None = Field(default=None, description="按轮续读时原样传入上页 next_cursor")
     seqs: list[Annotated[int, Field(ge=1)]] | None = Field(
         default=None, min_length=1, max_length=8, description="兼容旧事件编号，只能读正文"
     )
-    offset: int = Field(default=0, ge=0, description="仅按单个 ref 或 seq 续读的起始字符位置")
+    offset: int = Field(default=0, ge=0, description="单条正文续读的起始字符位置")
     max_chars: int = Field(
         default=2048, ge=1, le=4096, description="限制单块字符数。省略时按编号每块 2048，按轮共享 8192。"
     )
@@ -1182,15 +1206,15 @@ class ReadSessionEventsArguments(_StrictModel):
 
     @model_validator(mode="after")
     def validate_page(self) -> Self:
-        if sum(value is not None for value in (self.refs, self.turn, self.seqs)) != 1:
-            raise ValueError("refs、turn、seqs 需且仅能指定一个")
+        if sum(value is not None for value in (self.refs, self.turn, self.seqs, self.user_turns)) != 1:
+            raise ValueError("refs、turn、seqs、user_turns 需且仅能指定一个")
         if self.turn is not None:
             if self.offset:
                 raise ValueError("按轮次读取不能指定 offset")
             return self
         if self.cursor is not None:
             raise ValueError("只有按轮读取时可指定 cursor")
-        selected = self.refs or self.seqs
+        selected = self.refs or self.seqs or self.user_turns
         assert selected is not None
         if len(set(selected)) != len(selected) or (self.offset and len(selected) != 1):
             raise ValueError("事件编号不能重复，指定 offset 时只能读取一个事件")
@@ -1242,8 +1266,26 @@ class SearchSessionEventsOutput(_HistoryOutput):
     hits: list[HistoryHit] = Field(max_length=16)
 
 
+class SkippedHistoryItem(_StrictModel):
+    index: int = Field(ge=0, le=7)
+    turn: int | None = Field(ge=1)
+    reason: UserTurnReason | Literal["reference_mismatch", "unknown_event", "requires_ref"]
+    summary_ref: SessionEventRef | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class ReadSessionEventsOutput(_HistoryOutput):
-    blocks: list[HistoryBlock] = Field(min_length=1, max_length=8)
+    blocks: list[HistoryBlock] = Field(max_length=8)
+    # 旧日志不补写字段。新批次即使全部跳过也有逐项结果。
+    skipped: list[SkippedHistoryItem] | None = Field(default=None, max_length=8, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def validate_selection(self) -> Self:
+        skipped = self.skipped or []
+        count = len(self.blocks) + len(skipped)
+        indices = [item.index for item in skipped]
+        if not 1 <= count <= 8 or indices != sorted(set(indices)) or any(i >= count for i in indices):
+            raise ValueError("读取条目数量或跳过位置无效")
+        return self
 
 
 class TurnHistoryBlock(HistoryLocation):
