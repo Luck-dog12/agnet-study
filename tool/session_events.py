@@ -22,9 +22,6 @@ from app.session_directory import DirectoryIndex, ProjectedEvent, SessionEventRe
 from app.workflow import SessionContext
 
 
-_DESCRIPTION_BUDGET = 640
-
-
 class HistorySelectionError(ValueError):
     """单项查询只公开已经验证过的轮号、固定原因和可见摘要编号。"""
 
@@ -43,45 +40,6 @@ def _reader(source: SessionContext | tuple[SessionEvent, ...]) -> SessionEventRe
     return SessionEventReader(source, index.snapshot())
 
 
-def _restricted_turns(reader: SessionEventReader) -> str:
-    """限制预告开销。更早轮次和被省略的区间可按轮号另查。"""
-    labels = []
-    for span in reversed(reader.restricted[-8:]):
-        numbers = str(span.first) if span.first == span.last else f"{span.first}-{span.last}"
-        labels.append(f"{numbers}={span.reason}")
-    if not labels:
-        return ""
-    follow = "更早的限制已省略，可用 turns 核对。" if len(reader.restricted) > 8 else "其余已知轮次直接读原话，无需再列举。"
-    return "user_turns 跳过 " + "，".join(labels) + "。" + follow
-
-
-def session_directory_description(events: SessionContext | tuple[SessionEvent, ...]) -> str:
-    """模型优先看到最近可读的标记编号。说明中不包含正文、参数、调用 ID。"""
-    reader = _reader(events)
-    directory = reader.directory
-    text = f"当前会话 through_seq={len(reader.events)}，共{len(directory.parents)}轮。"
-    if isinstance(events, SessionContext):
-        text += _restricted_turns(reader)
-        text += f"已附历史约{directory.cached_tokens} tokens。最近可读编号（新到旧）"
-        refs = []
-        for entry in reversed(events.history[-24:]):
-            row = directory.row(entry.seq)
-            refs.append(row.ref)
-            if (entry.type == "tool/result" and row.link and row.link.call_seq
-                    and reader.access(row.link.call_seq) == "metadata"):
-                refs.append(directory.row(row.link.call_seq).ref)
-    else:
-        text += "最近事件编号（新到旧）"
-        refs = [row.ref for row in reversed(directory.rows[-24:])]
-    if not refs:
-        return text + "暂无"
-    for ref in refs:
-        if len(text) + len(ref) + 1 > _DESCRIPTION_BUDGET:
-            break
-        text += " " + ref
-    return text
-
-
 def list_session_events(
     arguments: ListSessionEventsArguments,
     events: SessionContext | tuple[SessionEvent, ...],
@@ -89,6 +47,10 @@ def list_session_events(
 ) -> ListSessionEventsOutput:
     """按物理事件顺序列出一页。旧快照上界只限制编号范围，不能恢复已失效的正文。"""
     reader = _reader(events)
+    # 缓存统计只属于生成这次模型请求的快照。原始日志和旧分页上界没有对应的缓存。
+    cache = {}
+    if isinstance(events, SessionContext) and arguments.through_seq in (None, len(reader.events)):
+        cache = dict(cached_tokens=reader.directory.cached_tokens, cache_budget_tokens=reader.directory.token_budget)
     events, directory = reader.events, reader.directory
     if arguments.through_seq is not None:
         if arguments.through_seq > len(events):
@@ -101,7 +63,7 @@ def list_session_events(
         return ListSessionEventsOutput(
             through_seq=len(events), turn_count=len(directory.parents), open_turn=open_turn,
             turn_access=[reader.turn_access(turn, directory) for turn in arguments.turns],
-            events=[], next_start_seq=None,
+            events=[], next_start_seq=None, **cache,
         )
     turn = arguments.turn
     if arguments.seq is not None:
@@ -129,6 +91,7 @@ def list_session_events(
         through_seq=len(events), turn_count=len(directory.parents), open_turn=open_turn, events=page,
         next_start_seq=stop if arguments.seq is None and stop < numbers.stop else None,
         turn_access=list(statuses.values()), summary_ref=statuses[turn].summary_ref if turn is not None else None,
+        **cache,
     )
 
 

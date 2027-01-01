@@ -1151,6 +1151,8 @@ class ListSessionEventsOutput(_StrictModel):
     through_seq: int = Field(ge=0)
     turn_count: int = Field(ge=0)
     open_turn: int | None = Field(ge=1)
+    cached_tokens: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    cache_budget_tokens: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
     events: list[SessionEventReference] = Field(max_length=32)
     turn_access: list[TurnAccess] | None = Field(default=None, max_length=32, exclude_if=lambda value: value is None)
     next_start_seq: int | None = Field(ge=1)
@@ -1186,7 +1188,7 @@ class ReadSessionEventsArguments(_StrictModel):
         default=None, min_length=1, max_length=8, description="按轮号读取唯一可读的用户原话，轮号不能重复"
     )
     refs: list[SessionEventRef] | None = Field(
-        default=None, min_length=1, max_length=8, description="从列表或搜索结果原样复制 ref，最多 8 项"
+        default=None, min_length=1, max_length=8, description="从缓存、列表或搜索结果原样复制 ref，最多 8 项"
     )
     turn: int | None = Field(default=None, ge=1, description="读取整轮")
     cursor: TurnReadCursor | None = Field(default=None, description="按轮续读时原样传入上页 next_cursor")

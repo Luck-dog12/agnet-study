@@ -28,7 +28,7 @@ from app.config import DEFAULT_HISTORY_CACHE_TOKENS, validate_history_cache_toke
 from app.daemon_executor import start_daemon_cleanup
 from app.session_directory import (
     MAX_SESSION_EVENTS, CachedTurn, DirectoryIndex, HistoryEntry, HistoryIndex,
-    RestrictedRange, SessionDirectory, SessionEventReader, extend_cache,
+    SessionDirectory, SessionEventReader, extend_cache,
 )
 from app.schemas import (
     AsyncTaskAcceptedOutput,
@@ -1126,7 +1126,6 @@ class _ClosedPrefix:
     notices: tuple[tuple[int, str], ...] = ()
     projected_seqs: tuple[int, ...] = ()
     visible: HistoryIndex = field(default_factory=HistoryIndex)
-    restricted: tuple[RestrictedRange, ...] = ()
     cached: tuple[CachedTurn, ...] = ()
     revoked: frozenset[str] = frozenset()
     active_async: tuple[tuple[str, tuple[str, int, str]], ...] = ()
@@ -1962,8 +1961,7 @@ class SessionEventWorkflow:
         visible = prefix.visible.extend(directory, projection.additions)
         reader = SessionEventReader(
             events, directory, projection.projected_seqs, visible, pending_turn_ids=frozenset(key[0] for key in pending),
-            restricted=prefix.restricted,
-        ).with_restrictions(prefix.turn + 1, projection.prefix.turn)
+        )
         cached = extend_cache(
             reader, prefix.cached, self.history_cache_tokens,
             first_turn=prefix.turn + 1, last_turn=projection.prefix.turn,
@@ -1976,10 +1974,8 @@ class SessionEventWorkflow:
             for item in projection.additions
         )
         self._prefix = _ClosedPrefix() if pending or crossing else replace(
-            projection.prefix, visible=visible, cached=cached, restricted=reader.restricted,
+            projection.prefix, visible=visible, cached=cached,
         )
-        # 进行中及连续中断的轮次只标在本次快照，下一步按实际闭合状态重新判定。
-        reader = reader.with_restrictions(projection.prefix.turn + 1, len(directory.parents))
         request = list(projection.request)
         _mask_stale_history(request, visible)
         plan_messages = tuple(request)

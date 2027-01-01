@@ -112,7 +112,7 @@ from tool.project_scan import matches_glob
 from tool.pending_changes import discard_pending_change, load_pending_change
 from tool.process_cancel import ProcessCancellationHandle
 from tool.session_events import (
-    HistorySelectionError, list_session_events, read_session_events, search_session_events, session_directory_description,
+    HistorySelectionError, list_session_events, read_session_events, search_session_events,
 )
 from tool.policy import (
     PolicyLoadError,
@@ -1205,8 +1205,10 @@ _REGISTRY = {
     ),
     "list_session_events": _ToolRegistration(
         description=(
+            "优先使用已有上下文。按需查询会话的 through_seq、turn_count、open_turn 和事件编号。"
+            "当前快照另返回自动缓存估算用量 cached_tokens 和上限 cache_budget_tokens。"
             '如需确认可读性，用 {"turns":[1,2]} 检查至多 8 轮。turn_access 的 access 指整轮，user_access 指用户原话。'
-            "缓存不足时，列举当前会话事件的带标记编号 ref。用 {} 分页，"
+            "用 {} 分页列举带标记编号 ref，"
             '用 {"turn":1} 限定第一轮，或 {"seq":7} 定位事件。轮外编号以 0 开头。'
             "access 为 text 可读正文，metadata 只可读元数据。跳过 hidden，当前轮直接使用上下文。"
             "有 summary_ref 时只读替代摘要。续页保持 turn 和 through_seq，传 start_seq=next_start_seq。"
@@ -1234,8 +1236,8 @@ _REGISTRY = {
     ),
     "read_session_events": _ToolRegistration(
         description=(
-            '已知轮号先排除目录提示要跳过的轮次，再直接用 {"user_turns":[1,2]} 批量读取其余用户原话。'
-            '缓存不足时原样复制列表或搜索的编号，例如 {"refs":["1:5:5-tooluse","1:6:6-toolresult"]}。'
+            '只补读已有上下文中缺少的内容。已知轮号可直接用 {"user_turns":[1,2]} 批量读取用户原话。'
+            "按事件读取时，把缓存、列表或搜索结果中的完整编号原样放进 refs 数组。"
             "跳过 hidden，不要拼造编号。tooluse 只显示工具名和关联编号等元数据。"
             "批量最多 8 项，blocks 按顺序返回可读内容，skipped 给出下标、轮号和原因。不要重复请求不可读项。"
             "有 summary_ref 时可用 refs 读摘要。仅单条可用 offset=next_offset 续读。"
@@ -1266,15 +1268,14 @@ TOOLSCHEMAS = [
 ]
 
 
+def tool_schemas() -> list[dict]:
+    """每次复制固定定义，隔离 SDK 或调用方对嵌套参数的修改。"""
+    return deepcopy(TOOLSCHEMAS)
+
+
 def tool_schemas_for_session(events: SessionContext | tuple[SessionEvent, ...]) -> list[dict]:
-    """只向本次 SDK 请求公开目录，避免多会话间共享动态说明。"""
-    schemas = deepcopy(TOOLSCHEMAS)
-    for schema in schemas:
-        function = schema["function"]
-        if function["name"] == "list_session_events":
-            function["description"] += "\n" + session_directory_description(events)
-            break
-    return schemas
+    """兼容旧调用方。工具定义与会话状态无关。"""
+    return tool_schemas()
 
 
 def get_tool_execution_metadata(

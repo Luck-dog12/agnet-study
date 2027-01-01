@@ -23,13 +23,6 @@ from tests.test_session_hardening import begin, completed
 from tool.registry import TOOLSCHEMAS, call_tool, tool_schemas_for_session
 
 
-def description(tools):
-    return next(
-        tool["function"]["description"] for tool in tools
-        if tool["function"]["name"] == "list_session_events"
-    )
-
-
 class SessionCatalogTests(unittest.TestCase):
     def setUp(self):
         self.workflow = SessionEventWorkflow.in_memory()
@@ -45,7 +38,7 @@ class SessionCatalogTests(unittest.TestCase):
         return ToolMessage.model_validate_json(raw).result
 
     def test_sdk_bound_snapshot_excludes_own_call_and_keeps_message_order(self):
-        static_description = description(TOOLSCHEMAS)
+        static_tools = json.dumps(TOOLSCHEMAS, ensure_ascii=False)
         client = FakeClient([
             reply(content="SECRET_ANSWER", reasoning="SECRET_REASONING"),
             reply(calls=[("SECRET_ID", "list_session_events", "{}")]),
@@ -61,22 +54,27 @@ class SessionCatalogTests(unittest.TestCase):
         agent.run("SECRET_USER")
         agent.run("列举以上事件")
         requests = client.completions.requests
-        self.assertIn("through_seq=3", description(requests[0]["tools"]))
-        directory = description(requests[1]["tools"])
-        self.assertIn("1:2:2-user", directory)
-        self.assertIn("1:4:4-assistant", directory)
-        self.assertNotIn("SECRET", directory)
-        self.assertEqual(description(TOOLSCHEMAS), static_description)
+        for request in requests:
+            self.assertEqual(json.dumps(request["tools"], ensure_ascii=False), static_tools)
+        self.assertNotIn("through_seq=", static_tools)
+        self.assertNotIn("1:2:2-user", static_tools)
+        self.assertNotIn("SECRET", static_tools)
+        self.assertEqual(requests[2]["messages"][:3], requests[1]["messages"])
+        self.assertEqual(requests[3]["messages"][:5], requests[2]["messages"])
         messages = requests[2]["messages"]
         self.assertEqual(
             [item["role"] for item in messages],
             ["system", "user", "user", "assistant", "tool"],
         )
         self.assertIn("SECRET_ANSWER", messages[1]["content"])
+        self.assertIn("1:2:2-user", messages[1]["content"])
+        self.assertIn("1:4:4-assistant", messages[1]["content"])
         self.assertNotIn("SECRET_REASONING", str(messages))
         self.assertEqual(messages[2]["content"], "列举以上事件")
         first = ToolResult.model_validate_json(messages[-1]["content"]).output
         self.assertEqual((first.through_seq, first.turn_count), (9, 2))
+        self.assertGreater(first.cached_tokens, 0)
+        self.assertEqual(first.cache_budget_tokens, self.workflow.history_cache_tokens)
         self.assertNotIn("groups", first.model_dump())
         self.assertEqual([block.seq for block in first.events], list(range(1, 10)))
         self.assertEqual([row.ref for row in first.events if row.access == "text"],
@@ -128,7 +126,17 @@ class SessionCatalogTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             SessionEventReference(**entry, access="hidden", ref="1:3:3-user")
 
-    def test_append_after_projection_does_not_advance_only_the_directory(self):
+    def test_tool_definitions_are_independent_of_snapshot_and_caller_mutation(self):
+        first = tool_schemas_for_session(())
+        completed(self.workflow)
+        second = tool_schemas_for_session(self.workflow.project_context("系统"))
+        self.assertEqual(first, second)
+        first[-1]["function"]["parameters"]["properties"].clear()
+        self.assertNotEqual(first, second)
+        self.assertEqual(second, TOOLSCHEMAS)
+        self.assertEqual(tool_schemas_for_session(self.workflow.events), second)
+
+    def test_append_after_projection_does_not_advance_the_lookup_watermark(self):
         client = FakeClient([
             reply(calls=[("first", "list_session_events", "{}")]),
             reply(content="完成"),
@@ -150,9 +158,9 @@ class SessionCatalogTests(unittest.TestCase):
         with patch.object(agent, "_refresh_messages", append_after_first_step_projection):
             agent.run("列目录")
         first, second = client.completions.requests
-        self.assertIn("through_seq=3", description(first["tools"]))
+        self.assertEqual(first["tools"], TOOLSCHEMAS)
         self.assertNotIn("LATE_NOTICE", str(first["messages"]))
-        self.assertIn("through_seq=9", description(second["tools"]))
+        self.assertEqual(second["tools"], first["tools"])
         self.assertIn("LATE_NOTICE", str(second["messages"]))
         result = ToolResult.model_validate_json(second["messages"][-1]["content"])
         self.assertEqual(result.output.through_seq, 3)
@@ -183,9 +191,10 @@ class SessionCatalogTests(unittest.TestCase):
         exact = self.query(seq=8).output
         self.assertEqual(exact.events[0].ref, "2:8:8-user")
         self.assertEqual([(block.seq, block.type) for block in exact.events], [(8, "user/message")])
-        directory = description(tool_schemas_for_session(self.workflow.events))
-        self.assertIn("through_seq=187", directory)
-        self.assertLessEqual(len(directory), 1024)
+        self.assertEqual(first.through_seq, summary.seq)
+        self.assertNotIn("cached_tokens", first.model_dump())
+        self.assertNotIn("cache_budget_tokens", first.model_dump())
+        self.assertEqual(tool_schemas_for_session(self.workflow.events), TOOLSCHEMAS)
 
     def test_open_long_turn_pages_cover_every_seq_once(self):
         self.workflow.append("turn/start", TurnStartEventData(turn_id="a" * 32))

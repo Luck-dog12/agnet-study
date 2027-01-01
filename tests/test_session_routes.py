@@ -17,7 +17,6 @@ from app.session_directory import HistoryEntry, MAX_SESSION_EVENTS, _TAGS
 from app.workflow import SessionEventError, SessionEventWorkflow, tool_result_snapshot
 from tests.test_agent import FakeClient, reply
 from tests.test_session_cache import notice, query
-from tests.test_session_catalog import description
 from tests.test_session_hardening import begin, completed, dispatch
 
 
@@ -101,7 +100,8 @@ class SessionRouteTests(unittest.TestCase):
             with patch("app.agent.call_tool", return_value=returned.model_dump_json()):
                 agent.run("检查配置")
             agent.run("上次的超时是多少")
-            self.assertIn("1:5:5-tooluse", description(sent[2]["tools"]))
+            self.assertEqual(sent[2]["tools"], sent[0]["tools"])
+            self.assertNotIn("1:5:5-tooluse", str(sent[2]))
             self.assertNotIn("timeout=30", str(sent[2:4]))
             self.assertNotIn("PRIVATE", str(sent[2:]))
             listing = json.loads(sent[3]["messages"][-1]["content"])["output"]
@@ -191,6 +191,8 @@ class SessionRouteTests(unittest.TestCase):
             workflow.append_compaction_summary(summary="仅摘要", replace_start_seq=1, replace_end_seq=6)
             context = workflow.project_context("系统")
             preview = query(context, "list_session_events", turns=[1, 2, 3], through_seq=10).output
+            self.assertNotIn("cached_tokens", preview.model_dump())
+            self.assertNotIn("cache_budget_tokens", preview.model_dump())
             self.assertEqual([s.user_access for s in preview.turn_access], ["hidden", "open", "unknown_turn"])
             self.assertNotIn("0:19:19-summary", preview.model_dump_json())
             current = query(context, "list_session_events", turn=1, limit=1).output.turn_access[0]

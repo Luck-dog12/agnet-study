@@ -235,10 +235,13 @@ class SessionHistoryTests(unittest.TestCase):
         agent.run("OPEN_CODE")
         tools = requests[1]["tools"]
         directory = next(t["function"]["description"] for t in tools if t["function"]["name"] == "list_session_events")
-        self.assertIn("2=open", directory)
+        self.assertNotIn("2=open", directory)
+        self.assertEqual(tools, requests[0]["tools"])
         self.assertNotIn("_CODE", directory)
         preview = ToolResult.model_validate_json(requests[2]["messages"][-1]["content"]).output
         self.assertEqual(preview.events, [])
+        self.assertEqual(preview.open_turn, 2)
+        self.assertGreater(preview.cached_tokens, 0)
         self.assertEqual([(t.turn, t.user_access) for t in preview.turn_access], [
             (2, "open"), (1, "readable"), (12, "unknown_turn"),
         ])
@@ -251,6 +254,29 @@ class SessionHistoryTests(unittest.TestCase):
         ])
         self.assertNotIn("OPEN_CODE", result.model_dump_json())
         self.assertEqual(self.invoke("read_session_events", user_turns=[2]).output.blocks[0].content, "OPEN_CODE")
+
+    def test_cache_plus_explicit_lookup_keeps_the_sdk_prefix_and_avoids_nested_history(self):
+        self.workflow = self.enterContext(SessionEventWorkflow.in_memory(history_cache_tokens=240))
+        agent, requests = self.agent([
+            reply(content="ok"), reply(content="ok"),
+            reply(calls=[("lookup", "read_session_events", '{"user_turns":[1],"max_chars":12}')]),
+            reply(content="found"), reply(content="ok"),
+        ])
+        for prompt in ("COLD_ID_7350" + "x" * 1024, "WARM_ID_8361", "compare both", "next"):
+            agent.run(prompt)
+        self.assertEqual(len(requests), 5)
+        self.assertTrue(all(request["tools"] == requests[0]["tools"] for request in requests))
+        before, after, later = [request["messages"] for request in requests[2:]]
+        self.assertEqual([m["role"] for m in before], ["system", "user", "user"])
+        self.assertEqual(after[:len(before)], before)
+        self.assertNotIn("COLD_ID", str(before))
+        self.assertNotIn("through_seq", str(before))
+        self.assertEqual(str(after).count("WARM_ID_8361"), 1)
+        self.assertEqual(str(after).count("COLD_ID_7350"), 1)
+        item, = ToolResult.model_validate_json(after[-1]["content"]).output.blocks
+        self.assertEqual((item.turn, item.content, item.next_offset), (1, "COLD_ID_7350", 12))
+        self.assertNotIn("COLD_ID", str(later))
+        self.assertNotIn("through_seq", str(later))
 
     def test_turn_read_via_sdk_reopens_without_recursive_results(self):
         with tempfile.TemporaryDirectory() as root:

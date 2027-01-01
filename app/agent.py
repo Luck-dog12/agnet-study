@@ -107,7 +107,7 @@ from tool.registry import (
     is_async_tool_call,
     is_parallel_read_tool,
     prepare_async_tool_call,
-    tool_schemas_for_session,
+    tool_schemas,
 )
 
 
@@ -959,14 +959,13 @@ class CodingAgent:
             self._commit("step/start", StepStartEventData(turn_id=turn_id, step=step))
             # 等待后台任务时可能收到第三次重复终态，先检查再请求模型。
             check_tool_limits()
-            # 目录和本步骤的查询共享同一份不可变前缀，排除查询自身产生的事件。
+            # 自动历史和本步骤的按需查询共享同一份快照，排除查询自身产生的事件。
             context = self._context
             snapshots: list[AssistantStreamSnapshot] = []
             try:
                 collected = self._request_model(
                     on_text_delta, snapshots,
                     messages=self._request_context_messages(context.request_messages),
-                    session_context=context,
                 )
                 assistant = _parse_assistant_message(collected.message)
                 if not assistant.tool_calls and (
@@ -1486,7 +1485,6 @@ class CodingAgent:
         *,
         messages: list[dict[str, Any]],
         allow_tools: bool = True,
-        session_context: SessionContext | None = None,
         response_format: dict[str, str] | None = None,
     ) -> _CollectedStream:
         if self._failed:
@@ -1506,7 +1504,7 @@ class CodingAgent:
             if response_format is not None:
                 request["response_format"] = response_format
             if allow_tools:
-                request.update(tools=tool_schemas_for_session(session_context or ()), tool_choice="auto")
+                request.update(tools=tool_schemas(), tool_choice="auto")
             response_stream = self._client.chat.completions.create(**request)
             with self._generation_lock:
                 if self._failed or generation != self._generation or cancelled.is_set():
